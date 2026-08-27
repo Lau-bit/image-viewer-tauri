@@ -264,7 +264,15 @@ window.imageAPI = {
   },
   listMultiFolderFiles: folders => invoke('list_multi_folder_files', { folders }),
 
+  // Every URL the <img> ever receives is produced here, which is why the
+  // asset-scope widening lives here too: tauri.conf.json ships an empty
+  // assetProtocol scope, so a convertFileSrc URL is refused until its file has
+  // been allowed. Putting it at this one chokepoint means no navigation path
+  // (drag-drop, file association, slideshow, paste) can reach the <img> without
+  // it. The Rust side accepts image files only, so this cannot be talked into
+  // opening up anything else -- see allow_image_asset.
   getFileUrl: async filePath => {
+    await invoke('allow_image_asset', { path: filePath }).catch(() => {});
     if (/\.(tif|tiff)$/i.test(filePath)) {
       try {
         return await tiffToObjectUrl(filePath);
@@ -300,20 +308,11 @@ window.imageAPI = {
   adjustWindowBorderlessEdges: (expand) => invoke('adjust_window_borderless_edges', { expand }),
 
   getEditorPath: () => invoke('get_editor_path'),
-  setEditorPath: async () => {
-    const selected = await dialog.open({
-      title: 'Choose image editor',
-      multiple: false,
-      directory: false,
-      filters: [
-        { name: 'Executables & Scripts', extensions: ['exe', 'bat', 'cmd', 'ps1', 'sh', 'py', 'js'] },
-        { name: 'All Files', extensions: ['*'] },
-      ],
-    });
-    if (!selected) return null;
-    await invoke('set_editor_path', { editorPath: selected });
-    return selected;
-  },
+  // No dialog here on purpose. set_editor_path opens the picker on the Rust
+  // side and returns what was chosen (null if cancelled), so the path this
+  // renderer hands over can never be the path that gets spawned -- see the
+  // comment on the command.
+  setEditorPath: () => invoke('set_editor_path'),
   openInEditor: filePath => invoke('open_in_editor', { filePath }),
 
   toggleFullscreen: () => invoke('window_toggle_fullscreen'),

@@ -40,7 +40,11 @@ const state = {
   // View mode
   trueSizeMode: false,
   appFillMode: false,
-  randomize: false,
+  // Starts ON. This is a fixed startup default rather than a remembered
+  // setting, which is also what makes it survive a webview reload: whatever
+  // discards the page (a wake from sleep that took the renderer process with
+  // it, a crash) leaves this back at true instead of at whatever it was.
+  randomize: true,
   randomOrder: [],
   randomIndex: -1,
   randomKnownFiles: new Set(),
@@ -2931,6 +2935,7 @@ function startSlideshow() {
   // there is none. stopSlideshow leaves the deck standing for exactly this.
   ensureRandomDeck();
   state.slideshow = true;
+  slideshowAdvanceFailures = 0;
   state.slideshowPausedForPassiveState = false;
   btnSlideshow.classList.add('active');
   refreshSlideshowPassiveState();
@@ -2958,7 +2963,17 @@ function slideshowHeld() {
   return state.slideshowPausedForPassiveState || state.slideshowPausedForMenu;
 }
 
-function scheduleSlideshowNext() {
+// One failed advance is not the end of the show. A wake, a folder-mode switch
+// landing mid-tick, or an eager scan that has not streamed in its second image
+// yet can each fail once while there is still a whole library to walk -- and
+// stopping on the first one is unrecoverable without the user noticing and
+// clicking. Only a run of consecutive failures is treated as real; the cost of
+// being wrong the other way is a few extra seconds of a still-lit slideshow.
+const SLIDESHOW_ADVANCE_RETRY_LIMIT = 3;
+const SLIDESHOW_ADVANCE_RETRY_MS = 2000;
+let slideshowAdvanceFailures = 0;
+
+function scheduleSlideshowNext(delayMs = state.slideshowDuration) {
   clearTimeout(state.slideshowTimer);
   if (!state.slideshow || slideshowHeld()) return;
   state.slideshowTimer = setTimeout(async () => {
@@ -2968,11 +2983,22 @@ function scheduleSlideshowNext() {
         scheduleSlideshowNext();
         return;
       }
+      slideshowAdvanceFailures++;
+      if (slideshowAdvanceFailures <= SLIDESHOW_ADVANCE_RETRY_LIMIT) {
+        debugLog('slideshow:advance-retry', {
+          attempt: slideshowAdvanceFailures,
+          files: state.folderFiles.length,
+        });
+        scheduleSlideshowNext(SLIDESHOW_ADVANCE_RETRY_MS);
+        return;
+      }
+      debugLog('slideshow:stopped-after-failures', { attempts: slideshowAdvanceFailures });
       stopSlideshow();
       return;
     }
+    slideshowAdvanceFailures = 0;
     scheduleSlideshowNext();
-  }, state.slideshowDuration);
+  }, delayMs);
 }
 
 function setSlideshowDuration(ms) {
@@ -3067,6 +3093,48 @@ async function refreshSlideshowPassiveState() {
 
   applySlideshowPassiveState(document.hidden || isMinimized);
 }
+
+// Windows freezes every timer in the process for the length of an S3 sleep, and
+// the wake does not reliably deliver `focus` or `visibilitychange`: if the
+// window was already unfocused when the machine went down, neither fires, and a
+// slideshow that paused itself on the way in has no event left to revive it. It
+// sits lit but frozen, which reads as the slideshow having switched itself off.
+//
+// The wall clock is the one signal that always survives. Date.now() jumps by the
+// length of the sleep while the interval that should have ticked every few
+// seconds did not run, so a gap far larger than the interval means the process
+// was suspended -- re-assert the intended state rather than waiting for an event
+// that may never arrive. performance.now() is no use here: it is the clock that
+// stops, which is the whole reason the gap is visible in Date.now() at all.
+const WAKE_WATCHDOG_INTERVAL_MS = 5000;
+const WAKE_WATCHDOG_GAP_MS = 20000;
+let wakeWatchdogLastTick = Date.now();
+
+// Re-derives the two holds from what is actually true right now instead of
+// trusting flags set before the machine went down. The menu hold matters as much
+// as the passive one: a right-click menu open at sleep is torn down by the OS
+// without the click that would normally close it, so the hold it set would
+// otherwise stay on forever.
+function resumeSlideshowAfterWake() {
+  if (!state.slideshow) return;
+  // Retire any isMinimized() probe still in flight -- it is reading state from
+  // before the sleep and would re-pause off a stale answer.
+  passiveStateCheckSequence++;
+  state.slideshowPausedForMenu = contextMenu.classList.contains('open');
+  state.slideshowPausedForPassiveState = document.hidden;
+  // No-ops while either hold is genuinely still set, so a machine that woke with
+  // the window minimized stays paused and resumes on the event, as before.
+  scheduleSlideshowNext();
+}
+
+setInterval(() => {
+  const now = Date.now();
+  const gap = now - wakeWatchdogLastTick;
+  wakeWatchdogLastTick = now;
+  if (gap < WAKE_WATCHDOG_GAP_MS) return;
+  debugLog('wake:detected', { gapMs: gap, slideshow: state.slideshow });
+  resumeSlideshowAfterWake();
+}, WAKE_WATCHDOG_INTERVAL_MS);
 
 // Slideshow dropdown: right-click opens dropdown, left-click toggles slideshow
 btnSlideshow.addEventListener('click', (e) => {
@@ -3755,6 +3823,7 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
     windowLabel = await window.imageAPI.getWindowLabel().catch(() => 'main');
     await Promise.all([loadAppSettings(), loadPersistedMultiFolders(), loadPersistedCategorizedState()]);
     setSlideshowDuration(state.slideshowDuration); // sync dropdown active state
+    syncRandomizeButton(); // state.randomize starts on -- light the button to match
     await window.imageAPI.setWindowSquareCorners(appSettings.squareAppCorners).catch(() => {});
     const isFirstWindow = windowLabel === 'main';
     const autoSlideshowStartup = isFirstWindow && appSettings.autoOpenSlideshow;

@@ -24,6 +24,7 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize,
     Position, Size, WebviewWindow, WebviewWindowBuilder,
 };
+use tauri_plugin_dialog::DialogExt;
 
 // Set on the executable when it is relaunched for "Open in new window", so the
 // new process runs as its own standalone instance instead of being folded into
@@ -67,6 +68,17 @@ const DWMWCP_DONOTROUND: u32 = 1;
 const IMAGE_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "svg", "ico", "avif", "tif", "tiff",
 ];
+
+// What the editor picker offers. The list lives here rather than in the
+// frontend because the picker itself now does too -- see set_editor_path.
+const EDITOR_PICKER_EXTS: &[&str] = &["exe", "bat", "cmd", "ps1", "sh", "py", "js"];
+
+// Backstop for read_file_bytes, which holds the file and its base64 encoding in
+// memory at once (and the renderer then decodes a third copy). No real TIFF
+// comes close; the cap only stops a pathological file from taking the process
+// out. Exceeding it fails the read, and getFileUrl's catch falls back to the
+// asset protocol, so the worst case is a TIFF that will not preview.
+const MAX_IMAGE_READ_BYTES: u64 = 512 * 1024 * 1024;
 const FOLDER_CACHE_TTL: Duration = Duration::from_secs(60);
 const CATEGORIZED_CACHE_TTL: Duration = Duration::from_secs(60);
 const MULTI_FOLDER_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -2521,15 +2533,53 @@ async fn get_folder_files(
 // Returned as base64 rather than Vec<u8> — Tauri's IPC serializes a Vec<u8> as
 // a JSON array of numbers, which is far slower to encode/decode and several
 // times larger on the wire than a base64 string for multi-MB image files.
+//
+// Restricted to image files, and capped: this is a read primitive the webview
+// can aim anywhere, and its only caller is the TIFF decoder in api.js. Nothing
+// legitimate asks it for a private key or a settings file, so nothing may.
 #[tauri::command]
 async fn read_file_bytes(file_path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        fs::read(file_path)
+        let path = PathBuf::from(&file_path);
+        if !is_image_path(&path) {
+            return Err("Not an image file.".to_string());
+        }
+        let metadata =
+            fs::metadata(&path).map_err(|error| format!("Failed to read file: {error}"))?;
+        if !metadata.is_file() {
+            return Err("Not a file.".to_string());
+        }
+        if metadata.len() > MAX_IMAGE_READ_BYTES {
+            return Err("Image is too large to read.".to_string());
+        }
+        fs::read(&path)
             .map(|bytes| BASE64.encode(bytes))
             .map_err(|error| format!("Failed to read file: {error}"))
     })
     .await
     .map_err(|error| format!("Failed to read file: {error}"))?
+}
+
+// The one door through which the webview widens the asset-protocol scope.
+//
+// `assetProtocol.scope` ships empty, so an asset: URL is refused until the file
+// behind it has been allowed here -- and what may be allowed is what may be
+// read. Holding that to image files that already exist means a webview running
+// hostile code (the realistic route being a decoder bug in a viewed image)
+// gains "any picture on this disk" rather than "any file on this disk": no
+// keys, no tokens, no browser databases.
+//
+// api.js calls this from getFileUrl, the single place a displayed URL is
+// produced, so coverage does not depend on remembering it at each call site.
+// The scope is a set, so re-allowing a file already in it is free; it grows
+// only with the number of distinct images viewed in one run.
+#[tauri::command]
+fn allow_image_asset(app: AppHandle, path: String) -> bool {
+    let path = PathBuf::from(path);
+    if !is_image_path(&path) || !path.is_file() {
+        return false;
+    }
+    app.asset_protocol_scope().allow_file(&path).is_ok()
 }
 
 // async + spawn_blocking like the other I/O commands in this file — a plain
@@ -2875,26 +2925,76 @@ async fn get_editor_path(app: AppHandle) -> Option<String> {
         .unwrap_or_default()
 }
 
+// The picker runs HERE, and the path never crosses the IPC boundary inward.
+//
+// It used to take the path as an argument, with the file dialog in api.js. But
+// a Tauri command is callable from any script in the webview, not only from the
+// wrapper placed in front of it -- so that signature let the webview name the
+// program open_in_editor spawns. An extension allowlist would not have helped:
+// the dangerous choices (mshta.exe, rundll32.exe) are ordinary .exe files that
+// do something attacker-chosen with a single argument. What matters is not
+// which file is named but who names it, so the picker moved to this side. The
+// user still chooses whatever they like; nothing else chooses for them.
 #[tauri::command]
 async fn set_editor_path(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
-    editor_path: String,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
+    // blocking_pick_file must not run on the main thread, and the picker stays
+    // open for as long as the user takes -- hence spawn_blocking, and hence
+    // taking settings_lock only afterwards. Holding it across the dialog would
+    // stall every other settings write (the debounced set_last_file included)
+    // for as long as the window is up.
+    let dialog_app = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        dialog_app
+            .dialog()
+            .file()
+            .set_title("Choose image editor")
+            .add_filter("Executables & Scripts", EDITOR_PICKER_EXTS)
+            .blocking_pick_file()
+    })
+    .await
+    .map_err(|error| format!("Failed to open editor picker: {error}"))?;
+
+    let Some(editor_path) = picked
+        .and_then(|file| file.into_path().ok())
+        .map(|path| path.to_string_lossy().to_string())
+    else {
+        return Ok(None);
+    };
+
     run_locked(&state.settings_lock, move || {
         let mut settings = load_settings_inner(&app);
         settings.editor_path = Some(editor_path.clone());
         save_settings_inner(&app, &settings)?;
-        Ok(editor_path)
+        Ok(Some(editor_path))
     })
     .await
 }
 
 #[tauri::command]
 fn open_in_editor(app: AppHandle, file_path: String) -> bool {
+    // This string becomes argv[1] of another process, so it is held to an image
+    // file that exists rather than passed through. Several stock Windows
+    // binaries fetch and run remote content given exactly one argument, which
+    // is the other half of the escalation set_editor_path closes.
+    let file_path = PathBuf::from(file_path);
+    if !is_image_path(&file_path) || !file_path.is_file() {
+        return false;
+    }
+
     let Some(editor_path) = load_settings_inner(&app).editor_path else {
         return false;
     };
+
+    // Re-checked at spawn time and not only when it was picked: settings.json
+    // is an ordinary file, and the value may have been written by something
+    // other than the picker since.
+    let editor_path = PathBuf::from(editor_path);
+    if !editor_path.is_file() {
+        return false;
+    }
 
     Command::new(editor_path)
         .arg(file_path)
@@ -3186,6 +3286,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             adjust_window_borderless_edges,
+            allow_image_asset,
             cleanup_pasted_file,
             copy_to_clipboard,
             get_categorized_state,
