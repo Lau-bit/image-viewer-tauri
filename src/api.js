@@ -329,6 +329,7 @@ window.imageAPI = {
   onOpenFile: callback => listen('image-open-file', event => callback(event.payload)),
   onExternalOpenRequested: callback => listen('image-external-open-requested', event => callback(event.payload)),
   onFullscreenChanged: callback => listen('window-fullscreen-changed', event => callback(event.payload)),
+  onMinimizedChanged: callback => listen('window-minimized-changed', event => callback(event.payload)),
   onTauriDragEnter: callback => listen('tauri://drag-enter', event => callback(event.payload)),
   onTauriDragLeave: callback => listen('tauri://drag-leave', event => callback(event.payload)),
   onTauriDragDrop: callback => listen('tauri://drag-drop', event => callback(event.payload)),

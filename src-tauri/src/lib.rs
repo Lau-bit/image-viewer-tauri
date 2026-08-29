@@ -54,7 +54,8 @@ use windows_sys::Win32::{
     },
     UI::Shell::{DragQueryFileW, HDROP},
     UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, ShowWindowAsync, SW_MINIMIZE,
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindowAsync,
+        SW_MINIMIZE,
     },
 };
 
@@ -2863,6 +2864,14 @@ async fn set_multi_folders(
     .await
 }
 
+// The only writer of first_window/secondary_window, deliberately driven by an
+// explicit user action and nothing else. Beyond this app, window-control's
+// "Send all apps home" reads these keys to put the window back after a display
+// topology change (3-monitor desk <-> single sim-racing display) sweeps it onto
+// a monitor that no longer exists. Such a change blurs and moves every window on
+// the desktop at once, so any automatic trigger here — blur, Moved, Resized, a
+// close handler — would record the swept-away position as home and destroy the
+// very record the recovery reads. Never add one.
 #[tauri::command]
 async fn save_window_position_preset(
     app: AppHandle,
@@ -2871,7 +2880,6 @@ async fn save_window_position_preset(
     preset: String,
 ) -> Result<WindowBounds, String> {
     let logical_state = current_logical_window_state(&window)?;
-    let bounds = window_bounds_from_state(logical_state);
 
     run_locked(&state.settings_lock, move || {
         let mut settings = load_settings_inner(&app);
@@ -2893,10 +2901,14 @@ async fn save_window_position_preset(
             _ => return Err(format!("Unknown window position preset: {preset}")),
         }
         settings.window = None;
-        save_settings_inner(&app, &settings)
+        save_settings_inner(&app, &settings)?;
+        // Report what actually landed in the file rather than the measured
+        // geometry: with expand_borderless_edges on the two differ by the 2px
+        // outset above, and the confirmation the user reads has to match the
+        // record everything else restores from.
+        Ok(window_bounds_from_state(stored))
     })
-    .await?;
-    Ok(bounds)
+    .await
 }
 
 #[tauri::command]
@@ -3159,9 +3171,67 @@ fn window_is_fullscreen(window: WebviewWindow) -> Result<bool, String> {
     window.is_fullscreen().map_err(|error| error.to_string())
 }
 
+// Ask Windows directly rather than tao. `WebviewWindow::is_minimized()` returns
+// tao's own cached flag, and that flag is only updated by the paths tao itself
+// observes: after an external restore (taskbar click, Alt-Tab, another process
+// calling ShowWindow) it keeps answering `true` indefinitely while the window is
+// plainly on screen. The slideshow's pause/resume decision is made entirely from
+// this value, so a stale `true` silently freezes a visible slideshow -- and the
+// only thing that used to clear it was a `focus` event, which never arrives for
+// a slideshow deliberately left running on a background monitor.
+//
+// `document.hidden` cannot cover for it either: in this stack (tauri 2.11.2,
+// tao 0.35.2, wry 0.55.1, WebView2) `visibilitychange` never fires on minimize,
+// so the renderer's `document.hidden` is effectively pinned to false.
+// Measured 2026-08-16; see tauri-minimized-state-signals in the knowledge base.
+#[cfg(windows)]
+fn window_is_iconic(window: &WebviewWindow) -> Option<bool> {
+    let hwnd = window.hwnd().ok()?;
+    Some(unsafe { IsIconic(hwnd.0 as _) } != 0)
+}
+
+#[cfg(not(windows))]
+fn window_is_iconic(_window: &WebviewWindow) -> Option<bool> {
+    None
+}
+
 #[tauri::command]
 fn window_is_minimized(window: WebviewWindow) -> Result<bool, String> {
+    if let Some(iconic) = window_is_iconic(&window) {
+        return Ok(iconic);
+    }
     window.is_minimized().map_err(|error| error.to_string())
+}
+
+// A restore performed by anyone other than this app delivers no event the
+// renderer can see: `visibilitychange` never fires, `WindowEvent::Resized` is
+// filtered for SIZE_MINIMIZED, and requestAnimationFrame is not throttled while
+// minimized. Polling IsIconic and emitting on change is the only signal that
+// survives a taskbar or Alt-Tab restore, so the slideshow can resume without
+// the window ever having to take focus.
+const MINIMIZE_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+fn spawn_minimize_watcher(app: &AppHandle, label: String) {
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let mut last: Option<bool> = None;
+        loop {
+            std::thread::sleep(MINIMIZE_POLL_INTERVAL);
+            let Some(window) = handle.get_webview_window(&label) else {
+                // Window is gone -- so is anything to report on.
+                return;
+            };
+            let Some(iconic) = window_is_iconic(&window) else {
+                return;
+            };
+            if last == Some(iconic) {
+                continue;
+            }
+            last = Some(iconic);
+            // emit_to this one window: each viewer window tracks its own state.
+            let _ = handle.emit_to(label.as_str(), "window-minimized-changed", iconic);
+        }
+    });
 }
 
 #[tauri::command]
@@ -3271,6 +3341,7 @@ pub fn run() {
                     );
                 }
                 let _ = ensure_window_visible(&window);
+                spawn_minimize_watcher(app.handle(), window.label().to_string());
             }
 
             // Only now can an external open safely build a window: the

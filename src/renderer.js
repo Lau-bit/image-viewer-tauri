@@ -2929,8 +2929,26 @@ updateFillBiasDisplay();
 // ==============================
 // Slideshow
 // ==============================
+// The slideshow is supposed to be ON. Only the user's own click on the button
+// clears this; nothing internal is allowed to. Every "the slideshow switched
+// itself off" report traced back to some internal path deciding on the app's
+// behalf that it should stop -- a startup with no deck yet, or a short run of
+// advances that could not find a second image while a 61k-file scan was still
+// streaming in. Intent and running-state are therefore separate: `slideshow` is
+// whether it is ticking right now, `slideshowDesired` is whether it should be,
+// and the supervisor below closes the gap whenever it opens.
+let slideshowDesired = false;
+
 function startSlideshow() {
-  if (!state.filePath || !state.folderFiles.length) return;
+  slideshowDesired = true;
+  // Nothing to show yet (startup before the first image, an empty filter). Stay
+  // armed and let the supervisor start it the moment a deck exists, rather than
+  // silently returning and leaving auto-open looking like it never fired.
+  if (!state.filePath || !state.folderFiles.length) {
+    btnSlideshow.classList.add('active');
+    debugLog('slideshow:armed-waiting-for-deck', { files: state.folderFiles.length });
+    return;
+  }
   // Resumes an existing deck from where it stopped; only deals a new one when
   // there is none. stopSlideshow leaves the deck standing for exactly this.
   ensureRandomDeck();
@@ -2950,12 +2968,36 @@ function stopSlideshow() {
 }
 
 function toggleSlideshow() {
-  if (state.slideshow) {
+  if (slideshowDesired || state.slideshow) {
+    // The one and only off switch.
+    slideshowDesired = false;
     stopSlideshow();
   } else {
     startSlideshow();
   }
 }
+
+// Closes the gap between "should be running" and "is running" on a slow tick.
+// It is what makes auto-open unconditional: whatever went wrong -- the deck was
+// empty at startup, a scan replaced the file set, a timer was dropped by the OS
+// across a sleep -- the next pass simply starts it again. It never turns the
+// slideshow off.
+const SLIDESHOW_SUPERVISOR_INTERVAL_MS = 4000;
+setInterval(() => {
+  if (!slideshowDesired || slideshowHeld()) return;
+  if (!state.filePath || !state.folderFiles.length) return;
+  if (!state.slideshow) {
+    debugLog('slideshow:supervisor-restart', { files: state.folderFiles.length });
+    startSlideshow();
+    return;
+  }
+  // Running, but with no timer pending and no hold to explain it -- a tick was
+  // lost. Re-arm rather than waiting for an event that may never come.
+  if (!state.slideshowTimer) {
+    debugLog('slideshow:supervisor-rearm', {});
+    scheduleSlideshowNext();
+  }
+}, SLIDESHOW_SUPERVISOR_INTERVAL_MS);
 
 // Either hold — the window being passive, or an open right-click menu — keeps
 // the timer from advancing. Both must clear before the slideshow ticks again.
@@ -2963,14 +3005,18 @@ function slideshowHeld() {
   return state.slideshowPausedForPassiveState || state.slideshowPausedForMenu;
 }
 
-// One failed advance is not the end of the show. A wake, a folder-mode switch
-// landing mid-tick, or an eager scan that has not streamed in its second image
-// yet can each fail once while there is still a whole library to walk -- and
-// stopping on the first one is unrecoverable without the user noticing and
-// clicking. Only a run of consecutive failures is treated as real; the cost of
-// being wrong the other way is a few extra seconds of a still-lit slideshow.
+// A failed advance is never terminal. A wake, a folder-mode switch landing
+// mid-tick, or an eager scan that has not streamed in its second image yet can
+// each fail while there is still a whole library to walk -- and stopping is
+// unrecoverable without the user noticing the dark button and clicking it. The
+// retry limit no longer decides whether to give up (nothing does); it only
+// decides when to slow the retries down.
 const SLIDESHOW_ADVANCE_RETRY_LIMIT = 3;
 const SLIDESHOW_ADVANCE_RETRY_MS = 2000;
+// Past the first few retries this is no longer a transient miss, so poll gently
+// instead of stopping -- the slideshow stays armed and picks up the moment a
+// second image becomes reachable again.
+const SLIDESHOW_ADVANCE_IDLE_RETRY_MS = 5000;
 let slideshowAdvanceFailures = 0;
 
 function scheduleSlideshowNext(delayMs = state.slideshowDuration) {
@@ -2983,17 +3029,28 @@ function scheduleSlideshowNext(delayMs = state.slideshowDuration) {
         scheduleSlideshowNext();
         return;
       }
+      // Failing to advance is a WAIT, never an exit. There is always a reason
+      // that resolves on its own: the startup auto-slideshow begins as soon as
+      // the eager scan yields its first image, so on a cold scan of a large
+      // library (measured: 61,605 files behind a single-category filter)
+      // folderFiles legitimately sits at 1 for minutes; a category filter can be
+      // narrowed to one image and widened again; a folder-mode switch can land
+      // mid-tick. The old code gave up after 3 retries (~6s) and called
+      // stopSlideshow(), which is unrecoverable without the user noticing the
+      // dark button and clicking it -- and is what "the slideshow stops by
+      // itself" was. Keep retrying instead, slowing down once it is clear this
+      // is not a transient miss so a genuinely single-image folder costs nothing.
       slideshowAdvanceFailures++;
-      if (slideshowAdvanceFailures <= SLIDESHOW_ADVANCE_RETRY_LIMIT) {
-        debugLog('slideshow:advance-retry', {
-          attempt: slideshowAdvanceFailures,
-          files: state.folderFiles.length,
-        });
-        scheduleSlideshowNext(SLIDESHOW_ADVANCE_RETRY_MS);
-        return;
-      }
-      debugLog('slideshow:stopped-after-failures', { attempts: slideshowAdvanceFailures });
-      stopSlideshow();
+      const retryDelay = slideshowAdvanceFailures <= SLIDESHOW_ADVANCE_RETRY_LIMIT
+        ? SLIDESHOW_ADVANCE_RETRY_MS
+        : SLIDESHOW_ADVANCE_IDLE_RETRY_MS;
+      debugLog('slideshow:advance-retry', {
+        attempt: slideshowAdvanceFailures,
+        files: state.folderFiles.length,
+        retryMs: retryDelay,
+        scanning: categorizedScanInFlight > 0,
+      });
+      scheduleSlideshowNext(retryDelay);
       return;
     }
     slideshowAdvanceFailures = 0;
@@ -3310,8 +3367,16 @@ btnSettings.addEventListener('click', (e) => {
 
 async function saveWindowPositionPreset(preset) {
   try {
-    await window.imageAPI.saveWindowPositionPreset(preset);
-    showToast(preset === 'first' ? 'Saved 1st window default' : 'Saved 2nd+ window default');
+    // Name the geometry that was recorded, so a save made after the window was
+    // dragged somewhere unintended is visible as wrong immediately instead of
+    // at the next launch.
+    const bounds = await window.imageAPI.saveWindowPositionPreset(preset);
+    const label = preset === 'first' ? 'Saved 1st window default' : 'Saved 2nd+ window default';
+    showToast(
+      bounds
+        ? `${label}: ${bounds.x}, ${bounds.y} · ${bounds.width}×${bounds.height}`
+        : label
+    );
   } catch (error) {
     debugLog('window:preset-save-error', {
       preset,
@@ -3755,6 +3820,22 @@ window.imageAPI.onExternalOpenRequested(() => {
 window.imageAPI.onFullscreenChanged(setFullscreenUi);
 window.imageAPI.isFullscreen().then(setFullscreenUi);
 
+// The authoritative minimize/restore signal. Everything else this file used to
+// rely on lies in this stack (tauri 2.11.2 / tao 0.35.2 / wry 0.55.1 / WebView2):
+// `visibilitychange` never fires, so `document.hidden` is pinned to false; and
+// tao's cached is_minimized() keeps answering `true` forever after an external
+// restore. This event is emitted by a Rust thread polling IsIconic, which is the
+// state Windows itself keeps, so it is true on every restore path -- including
+// the taskbar/Alt-Tab restore that delivers no focus event and therefore used to
+// leave a visible slideshow frozen with nothing left to revive it.
+window.imageAPI.onMinimizedChanged(isMinimized => {
+  debugLog('window:minimized-changed', { isMinimized, slideshow: state.slideshow });
+  // Retire any in-flight is_minimized() probe: it is reading the stale cached
+  // flag and would re-pause off it after we have already resumed.
+  passiveStateCheckSequence++;
+  applySlideshowPassiveState(!!isMinimized);
+});
+
 document.getElementById('titlebar-drag').addEventListener('mousedown', (e) => {
   if (e.button === 0) {
     window.imageAPI.startWindowDrag();
@@ -3839,6 +3920,12 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
 
     const initialFile = await window.imageAPI.getInitialFile().catch(() => null);
     const shouldAutoOpenSlideshow = isFirstWindow && appSettings.autoOpenSlideshow && !externalOpenRequestedDuringStartup;
+    // Arm before anything can go wrong, not after everything went right. The
+    // call further down only runs when startup actually produced a file, so a
+    // scan that found nothing, timed out, or was still streaming used to leave
+    // auto-open silently unfired with no way back. Setting the intent here means
+    // the supervisor starts the slideshow whenever an image eventually appears.
+    if (shouldAutoOpenSlideshow) slideshowDesired = true;
 
     startupFile = initialFile;
     if (!startupFile && shouldAutoOpenSlideshow && !externalOpenRequestedDuringStartup) {
