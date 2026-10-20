@@ -2939,6 +2939,21 @@ updateFillBiasDisplay();
 // and the supervisor below closes the gap whenever it opens.
 let slideshowDesired = false;
 
+// The startup "Zoom to fill screen" setting belongs to the auto-opened
+// slideshow, so it is applied when that slideshow actually starts ticking, not
+// by the startup code that armed it. Those are often different moments: a
+// scan with no image yet leaves the start to the supervisor, long after
+// startup has returned, and a fill applied only on startup's own path was
+// silently skipped there.
+let autoSlideshowFillPending = false;
+
+function applyPendingAutoSlideshowFill() {
+  if (!autoSlideshowFillPending) return;
+  autoSlideshowFillPending = false;
+  setUiHidden(true);
+  setAppFillMode(true);
+}
+
 function startSlideshow() {
   slideshowDesired = true;
   // Nothing to show yet (startup before the first image, an empty filter). Stay
@@ -2949,6 +2964,7 @@ function startSlideshow() {
     debugLog('slideshow:armed-waiting-for-deck', { files: state.folderFiles.length });
     return;
   }
+  applyPendingAutoSlideshowFill();
   // Resumes an existing deck from where it stopped; only deals a new one when
   // there is none. stopSlideshow leaves the deck standing for exactly this.
   ensureRandomDeck();
@@ -2971,6 +2987,7 @@ function toggleSlideshow() {
   if (slideshowDesired || state.slideshow) {
     // The one and only off switch.
     slideshowDesired = false;
+    autoSlideshowFillPending = false;
     stopSlideshow();
   } else {
     startSlideshow();
@@ -3925,7 +3942,17 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
     // scan that found nothing, timed out, or was still streaming used to leave
     // auto-open silently unfired with no way back. Setting the intent here means
     // the supervisor starts the slideshow whenever an image eventually appears.
-    if (shouldAutoOpenSlideshow) slideshowDesired = true;
+    //
+    // Never for a launch that names a file (double-click, CLI): that user asked
+    // to see that file, and auto-open has only ever applied to a bare launch.
+    // Arming it here anyway had the supervisor start a slideshow seconds after
+    // every double-click, and one that skipped the fill zoom, since that is
+    // applied only to the auto-opened show.
+    const autoSlideshowArmed = shouldAutoOpenSlideshow && !initialFile;
+    if (autoSlideshowArmed) {
+      slideshowDesired = true;
+      autoSlideshowFillPending = appSettings.autoSlideshowFillZoom;
+    }
 
     startupFile = initialFile;
     if (!startupFile && shouldAutoOpenSlideshow && !externalOpenRequestedDuringStartup) {
@@ -3956,8 +3983,13 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
       }
     }
 
-    if (startupFile && !initialFile && shouldAutoOpenSlideshow && externalOpenRequestedDuringStartup) {
+    // A file opened from outside while the scan ran is what the user asked to
+    // see, the same as one named on the command line: stand the armed auto-open
+    // down too, or the supervisor would start it the moment an image appears.
+    if (autoSlideshowArmed && externalOpenRequestedDuringStartup) {
       startupFile = null;
+      slideshowDesired = false;
+      autoSlideshowFillPending = false;
     }
 
     if (startupFile) {
@@ -3971,14 +4003,11 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
       }
       viewedFolderTab = state.mode;
       renderFolderPanelSections();
-      if (!initialFile && shouldAutoOpenSlideshow) {
+      if (autoSlideshowArmed) {
         // No setRandomize(true) here any more: the slideshow shuffles on its
         // own, and forcing the browse order to random was what made the arrow
-        // keys stop stepping through the folder in order.
-        if (appSettings.autoSlideshowFillZoom) {
-          setUiHidden(true);
-          setAppFillMode(true);
-        }
+        // keys stop stepping through the folder in order. The fill zoom comes
+        // with the start itself (applyPendingAutoSlideshowFill).
         startSlideshow();
       }
     }
