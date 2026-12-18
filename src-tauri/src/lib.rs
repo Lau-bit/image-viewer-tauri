@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
         Mutex,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -54,8 +54,8 @@ use windows_sys::Win32::{
     },
     UI::Shell::{DragQueryFileW, HDROP},
     UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, ShowWindowAsync,
-        SW_MINIMIZE,
+        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW,
+        SetPropW, ShowWindowAsync, SW_MINIMIZE,
     },
 };
 
@@ -154,6 +154,12 @@ struct Settings {
     auto_open_slideshow: bool,
     #[serde(default)]
     auto_slideshow_fill_zoom: bool,
+    // The configured main window is the "special 1st window": its own position
+    // preset, the startup auto-slideshow, and the marker App Launcher's ✕ Media
+    // leaves open. Off = every window, the first included, works like a 2nd+.
+    // On by default: that is how the app always behaved.
+    #[serde(default = "default_true")]
+    special_first_window: bool,
     #[serde(default)]
     edge_arrows_visible: bool,
     #[serde(default)]
@@ -183,6 +189,7 @@ impl Default for Settings {
             expand_borderless_edges: false,
             auto_open_slideshow: false,
             auto_slideshow_fill_zoom: false,
+            special_first_window: true,
             edge_arrows_visible: false,
             edge_arrows_invisible: false,
             last_file: None,
@@ -197,7 +204,7 @@ impl Default for Settings {
 }
 
 // What load_settings returns to the frontend (user-visible prefs + last_file for startup)
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LoadedPrefs {
     show_editor_button: bool,
@@ -205,9 +212,30 @@ struct LoadedPrefs {
     expand_borderless_edges: bool,
     auto_open_slideshow: bool,
     auto_slideshow_fill_zoom: bool,
+    special_first_window: bool,
     edge_arrows_visible: bool,
     edge_arrows_invisible: bool,
     last_file: Option<String>,
+}
+
+impl From<Settings> for LoadedPrefs {
+    fn from(s: Settings) -> Self {
+        Self {
+            show_editor_button: s.show_editor_button,
+            square_app_corners: s.square_app_corners,
+            expand_borderless_edges: s.expand_borderless_edges,
+            auto_open_slideshow: s.auto_open_slideshow,
+            auto_slideshow_fill_zoom: s.auto_slideshow_fill_zoom,
+            special_first_window: s.special_first_window,
+            edge_arrows_visible: s.edge_arrows_visible,
+            edge_arrows_invisible: s.edge_arrows_invisible,
+            last_file: s.last_file,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 // What save_settings receives from the frontend (only user-controlled toggles)
@@ -224,6 +252,8 @@ struct SavedPrefs {
     auto_open_slideshow: bool,
     #[serde(default)]
     auto_slideshow_fill_zoom: bool,
+    #[serde(default = "default_true")]
+    special_first_window: bool,
     #[serde(default)]
     edge_arrows_visible: bool,
     #[serde(default)]
@@ -2760,21 +2790,9 @@ fn get_window_label(window: WebviewWindow) -> String {
 
 #[tauri::command]
 async fn load_settings(app: AppHandle) -> LoadedPrefs {
-    tauri::async_runtime::spawn_blocking(move || {
-        let s = load_settings_inner(&app);
-        LoadedPrefs {
-            show_editor_button: s.show_editor_button,
-            square_app_corners: s.square_app_corners,
-            expand_borderless_edges: s.expand_borderless_edges,
-            auto_open_slideshow: s.auto_open_slideshow,
-            auto_slideshow_fill_zoom: s.auto_slideshow_fill_zoom,
-            edge_arrows_visible: s.edge_arrows_visible,
-            edge_arrows_invisible: s.edge_arrows_invisible,
-            last_file: s.last_file,
-        }
-    })
-    .await
-    .unwrap_or_default()
+    tauri::async_runtime::spawn_blocking(move || LoadedPrefs::from(load_settings_inner(&app)))
+        .await
+        .unwrap_or_else(|_| LoadedPrefs::from(Settings::default()))
 }
 
 // The mutators below all take settings_lock (via run_locked) — see the
@@ -2793,9 +2811,15 @@ async fn save_settings(
         full.expand_borderless_edges = settings.expand_borderless_edges;
         full.auto_open_slideshow = settings.auto_open_slideshow;
         full.auto_slideshow_fill_zoom = settings.auto_slideshow_fill_zoom;
+        full.special_first_window = settings.special_first_window;
         full.edge_arrows_visible = settings.edge_arrows_visible;
         full.edge_arrows_invisible = settings.edge_arrows_invisible;
-        save_settings_inner(&app, &full)
+        save_settings_inner(&app, &full)?;
+        // Outside processes read the setting off the window, so flip the marker
+        // now rather than at the next launch. Placement and auto-slideshow are
+        // startup decisions and follow at the next launch.
+        set_special_first_window_marker(full.special_first_window);
+        Ok(())
     })
     .await
 }
@@ -3195,6 +3219,44 @@ fn window_is_iconic(_window: &WebviewWindow) -> Option<bool> {
     None
 }
 
+// The "special 1st window" (Settings › Special 1st window), made visible to
+// other processes. App Launcher Tauri's ✕ Media closes every media window
+// except one carrying this property, so from outside the marker IS the setting:
+// it sits on the configured main window of the normal (non-standalone) process,
+// and only while the setting is on. A window property is per-HWND, readable
+// cross-process with GetPropW, and dies with the window — no file to go stale.
+// Renaming it breaks App Launcher (`IMAGE_VIEWER_SPECIAL_FIRST_WINDOW_PROP`).
+#[cfg(windows)]
+const SPECIAL_FIRST_WINDOW_PROP: &str = "SlaurImageViewer.SpecialFirstWindow";
+
+// The main window's HWND, recorded in setup on the main thread — 0 in a
+// standalone ("Open in new window") process, which is never the special one.
+// A raw handle so save_settings can flip the marker from a worker thread
+// without reaching for a Tauri window handle off the main thread.
+static MAIN_WINDOW_HWND: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(windows)]
+fn set_special_first_window_marker(on: bool) {
+    let hwnd = MAIN_WINDOW_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    let name: Vec<u16> = SPECIAL_FIRST_WINDOW_PROP
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        if on {
+            SetPropW(hwnd as HWND, name.as_ptr(), 1 as _);
+        } else {
+            RemovePropW(hwnd as HWND, name.as_ptr());
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_special_first_window_marker(_on: bool) {}
+
 #[tauri::command]
 fn window_is_minimized(window: WebviewWindow) -> Result<bool, String> {
     if let Some(iconic) = window_is_iconic(&window) {
@@ -3331,14 +3393,30 @@ pub fn run() {
                             settings.expand_borderless_edges,
                         );
                     }
-                } else if let Some(bounds) = settings.first_window.as_ref() {
-                    let _ = set_window_bounds(&window, bounds, settings.expand_borderless_edges);
-                    schedule_window_bounds_reassert(
-                        app.handle(),
-                        window.label().to_string(),
-                        *bounds,
-                        settings.expand_borderless_edges,
-                    );
+                } else {
+                    #[cfg(windows)]
+                    if let Ok(hwnd) = window.hwnd() {
+                        MAIN_WINDOW_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+                    }
+                    set_special_first_window_marker(settings.special_first_window);
+                    // With the special 1st window off, this window is simply the
+                    // first of the 2nd+ kind: it takes the 2nd+ preset (no
+                    // stagger — nothing of this process is open yet).
+                    let preset = if settings.special_first_window {
+                        settings.first_window.as_ref()
+                    } else {
+                        settings.secondary_window.as_ref()
+                    };
+                    if let Some(bounds) = preset {
+                        let _ =
+                            set_window_bounds(&window, bounds, settings.expand_borderless_edges);
+                        schedule_window_bounds_reassert(
+                            app.handle(),
+                            window.label().to_string(),
+                            *bounds,
+                            settings.expand_borderless_edges,
+                        );
+                    }
                 }
                 let _ = ensure_window_visible(&window);
                 spawn_minimize_watcher(app.handle(), window.label().to_string());

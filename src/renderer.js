@@ -120,6 +120,7 @@ function defaultAppSettings() {
     expandBorderlessEdges: false,
     autoOpenSlideshow: false,
     autoSlideshowFillZoom: false,
+    specialFirstWindow: true,
     edgeArrowsVisible: false,
     edgeArrowsInvisible: false,
     lastFile: null,
@@ -135,6 +136,7 @@ function normalizeAppSettings(s) {
     expandBorderlessEdges: !!s?.expandBorderlessEdges,
     autoOpenSlideshow: !!s?.autoOpenSlideshow,
     autoSlideshowFillZoom: !!s?.autoSlideshowFillZoom,
+    specialFirstWindow: s?.specialFirstWindow !== false,
     edgeArrowsVisible: !!s?.edgeArrowsVisible,
     edgeArrowsInvisible: !!s?.edgeArrowsInvisible,
     lastFile: typeof s?.lastFile === 'string' && s.lastFile ? s.lastFile : null,
@@ -198,12 +200,21 @@ function applySettingsInputs() {
   if (settingExpandBorderlessEdges) {
     settingExpandBorderlessEdges.checked = appSettings.expandBorderlessEdges;
   }
+  // The 1st-window position preset and the startup slideshow only ever apply to
+  // the special 1st window, so they grey out (values kept) while it is off.
+  const special = appSettings.specialFirstWindow;
+  if (settingSpecialFirstWindow) {
+    settingSpecialFirstWindow.checked = special;
+  }
+  if (settingSaveFirstWindow) settingSaveFirstWindow.disabled = !special;
+  if (settingResetFirstWindow) settingResetFirstWindow.disabled = !special;
   if (settingAutoOpenSlideshow) {
     settingAutoOpenSlideshow.checked = appSettings.autoOpenSlideshow;
+    settingAutoOpenSlideshow.disabled = !special;
   }
   if (settingAutoSlideshowFillZoom) {
     settingAutoSlideshowFillZoom.checked = appSettings.autoSlideshowFillZoom;
-    settingAutoSlideshowFillZoom.disabled = !appSettings.autoOpenSlideshow;
+    settingAutoSlideshowFillZoom.disabled = !special || !appSettings.autoOpenSlideshow;
   }
   if (settingEdgeArrowsVisible) {
     settingEdgeArrowsVisible.checked = appSettings.edgeArrowsVisible;
@@ -259,6 +270,7 @@ const settingResetSecondaryWindow   = document.getElementById('setting-reset-sec
 const settingSquareAppCorners       = document.getElementById('setting-square-app-corners');
 const settingExpandBorderlessEdges  = document.getElementById('setting-expand-borderless-edges');
 const settingShowEditorButton       = document.getElementById('setting-show-editor-button');
+const settingSpecialFirstWindow     = document.getElementById('setting-special-first-window');
 const settingAutoOpenSlideshow      = document.getElementById('setting-auto-open-slideshow');
 const settingAutoSlideshowFillZoom  = document.getElementById('setting-auto-slideshow-fill-zoom');
 const settingEdgeArrowsVisible      = document.getElementById('setting-edge-arrows-visible');
@@ -3453,6 +3465,14 @@ settingShowEditorButton.addEventListener('change', async () => {
   await saveAppSettings();
 });
 
+settingSpecialFirstWindow.addEventListener('change', async () => {
+  appSettings.specialFirstWindow = settingSpecialFirstWindow.checked;
+  await saveAppSettings();
+  showToast(appSettings.specialFirstWindow
+    ? 'Special 1st window on — position and startup slideshow from the next launch'
+    : 'Special 1st window off — every window works like a 2nd+ window');
+});
+
 settingAutoOpenSlideshow.addEventListener('change', async () => {
   appSettings.autoOpenSlideshow = settingAutoOpenSlideshow.checked;
   if (!appSettings.autoOpenSlideshow) {
@@ -3923,7 +3943,9 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
     setSlideshowDuration(state.slideshowDuration); // sync dropdown active state
     syncRandomizeButton(); // state.randomize starts on -- light the button to match
     await window.imageAPI.setWindowSquareCorners(appSettings.squareAppCorners).catch(() => {});
-    const isFirstWindow = windowLabel === 'main';
+    // With Special 1st window off, the configured main window is just the first
+    // of the 2nd+ kind — no startup slideshow (Rust gives it the 2nd+ preset).
+    const isFirstWindow = windowLabel === 'main' && appSettings.specialFirstWindow;
     const autoSlideshowStartup = isFirstWindow && appSettings.autoOpenSlideshow;
     const persistedFolderMode = getPersistedFolderMode();
     if ((autoSlideshowStartup && state.categorizedRoot) || (persistedFolderMode === 'categorized' && state.categorizedRoot)) {

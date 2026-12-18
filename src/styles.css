@@ -917,6 +917,15 @@ body.ui-hidden #debug-console.open {
   padding-left: 22px;
 }
 
+/* Greyed out while the setting they depend on is off (e.g. the 1st-window
+   controls with Special 1st window off). */
+.settings-button:disabled,
+.settings-option:has(> input:disabled) {
+  opacity: 0.4;
+  cursor: default;
+  pointer-events: none;
+}
+
 /* ==============================
    Fill Bias Panel
 ============================== */
