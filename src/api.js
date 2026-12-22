@@ -325,6 +325,10 @@ window.imageAPI = {
   startWindowDrag: () => invoke('window_start_drag'),
   getInitialFile: () => invoke('get_initial_file'),
 
+  // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
+  viewLogShow: (path, how) => invoke('view_log_show', { path, how }).catch(() => {}),
+  viewLogZoomed: () => invoke('view_log_zoomed').catch(() => {}),
+
   onCategorizedScanProgress: callback => listen('categorized-scan-progress', event => callback(event.payload)),
   onOpenFile: callback => listen('image-open-file', event => callback(event.payload)),
   onExternalOpenRequested: callback => listen('image-external-open-requested', event => callback(event.payload)),

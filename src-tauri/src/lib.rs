@@ -1,4 +1,5 @@
 mod sidecar_lock;
+mod view_log;
 use sidecar_lock::SidecarLock;
 
 use arboard::{Clipboard, ImageData};
@@ -3296,6 +3297,25 @@ fn spawn_minimize_watcher(app: &AppHandle, label: String) {
     });
 }
 
+// The viewing log (view_log.rs) is told what a window displays once the picture has
+// actually decoded. `path` is None when the window holds nothing worth logging: a pasted
+// temporary image, or a file that would not load. Only the raw handle crosses over.
+#[tauri::command]
+fn view_log_show(window: WebviewWindow, path: Option<String>, how: String) {
+    #[cfg(windows)]
+    if let Ok(hwnd) = window.hwnd() {
+        let path = path.map(|path| PathBuf::from(path.replace('/', "\\")));
+        view_log::show(window.label(), hwnd.0 as isize, path, &how);
+    }
+    #[cfg(not(windows))]
+    let _ = (window, path, how);
+}
+
+#[tauri::command]
+fn view_log_zoomed(window: WebviewWindow) {
+    view_log::zoomed(window.label());
+}
+
 #[tauri::command]
 fn window_minimize(window: WebviewWindow) -> Result<(), String> {
     window.minimize().map_err(|error| error.to_string())
@@ -3326,6 +3346,9 @@ fn window_start_drag(window: WebviewWindow) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Before the builder: a page can call in while the windows are still being created.
+    view_log::start("image-viewer");
+
     let state = AppState::default();
 
     // Seed the double-click dedupe with the file this process was launched with,
@@ -3462,6 +3485,8 @@ pub fn run() {
             set_last_file,
             set_multi_folders,
             set_window_square_corners,
+            view_log_show,
+            view_log_zoomed,
             window_close,
             window_is_fullscreen,
             window_is_minimized,
@@ -3479,10 +3504,11 @@ pub fn run() {
             // an invisible process with no UI that holds a Windows image lock on this
             // exe — which then fails the next build with "failed to remove file /
             // Access is denied (os error 5)". Diagnosed for real in tauri-dev-broker's
-            // GUI on 2026-07-26; this app spawns no long-lived thread today, so this is
-            // insurance against one being added. Safe to exit hard: the only Drop impl
-            // here is a scoped clipboard guard, and settings are written in commands.
+            // GUI on 2026-07-26. Safe to exit hard: the only Drop impl here is a scoped
+            // clipboard guard, settings are written in commands, and the viewing log's
+            // thread holds no runtime handle and is told to finish first.
             if let tauri::RunEvent::Exit = event {
+                view_log::finish();
                 std::process::exit(0);
             }
         });

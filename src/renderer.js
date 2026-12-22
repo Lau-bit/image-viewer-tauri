@@ -1117,7 +1117,20 @@ function armStartupWatchdog(ms = STARTUP_WATCHDOG_INIT_MS) {
 }
 armStartupWatchdog();
 
-async function loadFile(filePath, { temporary = false, fromRandom = false, index = null } = {}) {
+// What the <img> is currently being given, for the viewing log. Reported from the
+// image's own load event, so a picture counts from when it is on screen. `how` says who
+// chose it: 'open' / 'jump' / 'next' / 'prev' / 'random' are the user, 'slideshow' is
+// the slideshow, 'auto' is the app itself (startup, a changed folder or filter).
+let displayedMedia = null;
+let zoomLogged = false;
+
+function logDisplayedMedia(loaded) {
+  zoomLogged = false;
+  const path = loaded && displayedMedia && !displayedMedia.temporary ? displayedMedia.path : null;
+  window.imageAPI.viewLogShow(path, displayedMedia?.how || 'auto');
+}
+
+async function loadFile(filePath, { temporary = false, fromRandom = false, index = null, how = 'auto' } = {}) {
   if (!filePath) return;
   const sequence = ++loadSequence;
   const loadAction = startDebugAction('load', 'Load');
@@ -1180,6 +1193,7 @@ async function loadFile(filePath, { temporary = false, fromRandom = false, index
 
   const previousFileUrl = currentFileUrl;
   currentFileUrl = fileUrl;
+  displayedMedia = { path: filePath, temporary, how };
   image.src = fileUrl;
   debugLog('load:image-src-set', { sequence, src: shortPath(fileUrl) });
   window.imageAPI.revokeFileUrl(previousFileUrl);
@@ -1239,6 +1253,7 @@ image.addEventListener('load', () => {
     naturalHeight: image.naturalHeight,
     src: shortPath(image.currentSrc || image.src),
   });
+  logDisplayedMedia(true);
   if (state.appFillMode) {
     applyAppFillTransform(false);
   }
@@ -1247,6 +1262,7 @@ image.addEventListener('load', () => {
 
 image.addEventListener('error', () => {
   debugState.counters.imageErrors++;
+  logDisplayedMedia(false);
   debugLog('image:error', {
     filePath: state.filePath,
     src: shortPath(image.currentSrc || image.src),
@@ -1488,7 +1504,7 @@ function activeFileKeys() {
   return folderKeySet;
 }
 
-async function navigateRandomNext() {
+async function navigateRandomNext(how) {
   await refreshRandomFolderFiles(false);
 
   // The shuffled deck outlives a single slideshow run on purpose, which means it
@@ -1509,7 +1525,7 @@ async function navigateRandomNext() {
   const next = state.randomOrder[nextIndex];
   if (!next) return false;
   state.randomIndex = nextIndex;
-  loadFile(next, { fromRandom: true });
+  loadFile(next, { fromRandom: true, how });
   return true;
 }
 
@@ -1518,7 +1534,7 @@ function navigateRandomPrev() {
   state.randomIndex--;
   const prev = state.randomOrder[state.randomIndex];
   if (!prev) return false;
-  loadFile(prev, { fromRandom: true });
+  loadFile(prev, { fromRandom: true, how: 'prev' });
   return true;
 }
 
@@ -1543,12 +1559,12 @@ async function navigateNext() {
   lastNavTime = now;
 
   if (state.randomize) {
-    return noteNavigatedForSlideshow(await navigateRandomNext());
+    return noteNavigatedForSlideshow(await navigateRandomNext('random'));
   }
 
   const next = state.folderIndex + 1;
   if (next >= state.folderFiles.length) return false;
-  loadFile(state.folderFiles[next], { index: next });
+  loadFile(state.folderFiles[next], { index: next, how: 'next' });
   return noteNavigatedForSlideshow(true);
 }
 
@@ -1568,7 +1584,7 @@ function navigatePrev() {
 
   const prev = state.folderIndex - 1;
   if (prev < 0) return false;
-  loadFile(state.folderFiles[prev], { index: prev });
+  loadFile(state.folderFiles[prev], { index: prev, how: 'prev' });
   return noteNavigatedForSlideshow(true);
 }
 
@@ -1592,7 +1608,7 @@ async function slideshowAdvance() {
     return false;
   }
   lastNavTime = now;
-  return navigateRandomNext();
+  return navigateRandomNext('slideshow');
 }
 
 // Legacy wrapper; goes forward for delta > 0
@@ -1845,7 +1861,7 @@ async function openFileInMultiFolderMode(filePath, loadOptions = {}) {
     setActiveFolderMode('multi');
     renderFolderButton();
   }
-  await loadFile(filePath, loadOptions);
+  await loadFile(filePath, { how: 'open', ...loadOptions });
   viewedFolderTab = 'multi';
   renderFolderPanelSections();
 }
@@ -2483,6 +2499,11 @@ imageContainer.addEventListener('wheel', (e) => {
   const zoomRatio = state.zoom / oldZoom;
   state.panX = cursorX - (cursorX - state.panX) * zoomRatio;
   state.panY = cursorY - (cursorY - state.panY) * zoomRatio;
+
+  if (direction > 0 && !zoomLogged) {
+    zoomLogged = true;
+    window.imageAPI.viewLogZoomed();
+  }
 
   scheduleTransform();
 }, { passive: false });
@@ -3564,7 +3585,7 @@ function commitPositionEdit(value) {
   if (Number.isFinite(requested) && total > 1) {
     const target = state.folderFiles[Math.max(1, Math.min(total, requested)) - 1];
     if (target && fileKey(target) !== fileKey(state.filePath)) {
-      loadFile(target);
+      loadFile(target, { how: 'jump' });
       return;
     }
   }
