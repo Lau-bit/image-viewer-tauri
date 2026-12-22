@@ -10,6 +10,14 @@ if (!invoke || !listen || !dialog || !convertFileSrc) {
   console.error('Tauri API is not available.');
 }
 
+// All viewer windows of one process hear a plain `listen`, whichever window the event was
+// aimed at: going fullscreen or minimizing in one hid the title bar or paused the slideshow
+// of the others, and a file dropped on one opened in all. Listen as this window only.
+// (These scripts share one scope: a name used here must not exist in renderer.js.)
+const ownWindowLabel = tauri?.webviewWindow?.getCurrentWebviewWindow?.()?.label;
+const listenHere = (event, handler) =>
+  listen(event, handler, ownWindowLabel ? { target: { kind: 'WebviewWindow', label: ownWindowLabel } } : undefined);
+
 const IMAGE_FILTERS = [
   {
     name: 'Image Files',
@@ -329,12 +337,12 @@ window.imageAPI = {
   viewLogShow: (path, how) => invoke('view_log_show', { path, how }).catch(() => {}),
   viewLogZoomed: () => invoke('view_log_zoomed').catch(() => {}),
 
-  onCategorizedScanProgress: callback => listen('categorized-scan-progress', event => callback(event.payload)),
-  onOpenFile: callback => listen('image-open-file', event => callback(event.payload)),
+  onCategorizedScanProgress: callback => listenHere('categorized-scan-progress', event => callback(event.payload)),
+  onOpenFile: callback => listenHere('image-open-file', event => callback(event.payload)),
   onExternalOpenRequested: callback => listen('image-external-open-requested', event => callback(event.payload)),
-  onFullscreenChanged: callback => listen('window-fullscreen-changed', event => callback(event.payload)),
-  onMinimizedChanged: callback => listen('window-minimized-changed', event => callback(event.payload)),
-  onTauriDragEnter: callback => listen('tauri://drag-enter', event => callback(event.payload)),
-  onTauriDragLeave: callback => listen('tauri://drag-leave', event => callback(event.payload)),
-  onTauriDragDrop: callback => listen('tauri://drag-drop', event => callback(event.payload)),
+  onFullscreenChanged: callback => listenHere('window-fullscreen-changed', event => callback(event.payload)),
+  onMinimizedChanged: callback => listenHere('window-minimized-changed', event => callback(event.payload)),
+  onTauriDragEnter: callback => listenHere('tauri://drag-enter', event => callback(event.payload)),
+  onTauriDragLeave: callback => listenHere('tauri://drag-leave', event => callback(event.payload)),
+  onTauriDragDrop: callback => listenHere('tauri://drag-drop', event => callback(event.payload)),
 };

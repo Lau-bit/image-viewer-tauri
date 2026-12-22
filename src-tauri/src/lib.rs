@@ -17,7 +17,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
-        Mutex,
+        Mutex, OnceLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -285,8 +285,27 @@ enum PasteResult {
     File { file_path: String, temporary: bool },
 }
 
+/// The app handle for background threads. Cloning or dropping an `AppHandle`, or anything that
+/// does so inside (`get_webview_window`, `emit_to`), off the main thread races a non-atomic Rc
+/// in tao and kills the app without a message (measured in video-player-tauri, 2026-12-08). So:
+/// set once in `setup`, never dropped, and only borrowed to post work to the main thread.
+static APP: OnceLock<AppHandle> = OnceLock::new();
+
+/// Post `f` to the main thread. Dropped if `setup` has not run yet.
+fn on_main_thread(f: impl FnOnce(&AppHandle) + Send + 'static) {
+    if let Some(app) = APP.get() {
+        let _ = app.run_on_main_thread(move || {
+            if let Some(app) = APP.get() {
+                f(app);
+            }
+        });
+    }
+}
+
 #[derive(Default)]
 struct AppState {
+    // Last reported minimized state per window (`poll_minimized_windows`).
+    last_minimized: Mutex<HashMap<String, bool>>,
     folder_cache: Mutex<HashMap<PathBuf, FolderCacheEntry>>,
     categorized_cache: Mutex<HashMap<String, CategorizedCacheEntry>>,
     multi_folder_cache: Mutex<HashMap<Vec<String>, MultiFolderCacheEntry>>,
@@ -548,16 +567,37 @@ fn build_categorized_categories(
 
 // Mirrors image-categorizer-tauri's own hash_file: size + first 64KB hashed with DefaultHasher.
 // Both apps must be built with the same Rust toolchain for the hashes to line up.
+/// The categorizer's label file, for reading without its lock. A copy of the categorizer that
+/// still saves in place leaves the file broken for some 25 ms, so give a bad read another try.
+fn read_sidecar(path: &Path) -> Result<CategorizerSidecar, String> {
+    let mut attempt = 0;
+    loop {
+        let result = fs::read_to_string(path)
+            .map_err(|_| "Not a categorized folder (no .image-categorizer.json found).".to_string())
+            .and_then(|raw| {
+                serde_json::from_str(&raw)
+                    .map_err(|error| format!("Failed to parse .image-categorizer.json: {error}"))
+            });
+        attempt += 1;
+        if result.is_ok() || attempt == 5 || !path.is_file() {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn categorizer_hash_file(path: &Path, size: u64) -> Result<String, String> {
-    let mut file = File::open(path).map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
-    let mut buffer = vec![0u8; CATEGORIZER_HASH_SAMPLE_BYTES.min(size as usize).max(1)];
-    let read = file
-        .read(&mut buffer)
+    let file = File::open(path).map_err(|error| format!("Failed to open {}: {error}", path.display()))?;
+    // Not a single `read`: that may return less than asked for, which would give an unchanged
+    // file another id and cut it off from its labels (as in image-categorizer-tauri).
+    let mut buffer = Vec::with_capacity(CATEGORIZER_HASH_SAMPLE_BYTES.min(size as usize));
+    file.take(CATEGORIZER_HASH_SAMPLE_BYTES as u64)
+        .read_to_end(&mut buffer)
         .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
 
     let mut hasher = DefaultHasher::new();
     size.hash(&mut hasher);
-    buffer[..read].hash(&mut hasher);
+    buffer[..].hash(&mut hasher);
     Ok(format!("{:016x}", hasher.finish()))
 }
 
@@ -631,10 +671,7 @@ fn scan_categorized_root_blocking(
 ) -> Result<CategorizedRootView, String> {
     let root_path = PathBuf::from(&root);
     let sidecar_path = root_path.join(CATEGORIZER_SIDECAR_FILE_NAME);
-    let sidecar_raw = fs::read_to_string(&sidecar_path)
-        .map_err(|_| "Not a categorized folder (no .image-categorizer.json found).".to_string())?;
-    let sidecar: CategorizerSidecar = serde_json::from_str(&sidecar_raw)
-        .map_err(|error| format!("Failed to parse .image-categorizer.json: {error}"))?;
+    let sidecar = read_sidecar(&sidecar_path)?;
 
     let mut candidates = Vec::new();
     collect_categorized_candidates(&root_path, 0, &mut candidates)?;
@@ -1024,6 +1061,22 @@ fn load_settings_inner(app: &AppHandle) -> Settings {
 // the temp name must not depend on every caller remembering to hold one.
 static WRITE_JSON_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// Rename over a file that others may be reading. Windows refuses while a reader that does not
+/// share deletion (Python, a backup, a virus scanner) has it open, which passes in moments.
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempt = 0;
+    loop {
+        let result = fs::rename(from, to);
+        attempt += 1;
+        match &result {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 40 => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => return result,
+        }
+    }
+}
+
 fn write_json_atomic(path: &Path, data: &str, context: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -1051,7 +1104,7 @@ fn write_json_atomic(path: &Path, data: &str, context: &str) -> Result<(), Strin
         return Err(error);
     }
 
-    fs::rename(&tmp_path, path).map_err(|error| {
+    replace_file(&tmp_path, path).map_err(|error| {
         let _ = fs::remove_file(&tmp_path);
         format!("Failed to save {context}: {error}")
     })
@@ -1302,17 +1355,14 @@ const WINDOW_BOUNDS_REASSERT_DELAY: Duration = Duration::from_millis(300);
 // window call of its own, so it cannot park holding a runtime handle the way the
 // long-lived watcher thread documented in tauri-dev-broker's GUI did.
 fn schedule_window_bounds_reassert(
-    app: &AppHandle,
     label: String,
     bounds: WindowState,
     expand_edges: bool,
 ) {
-    let handle = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(WINDOW_BOUNDS_REASSERT_DELAY);
-        let target = handle.clone();
-        let _ = handle.run_on_main_thread(move || {
-            let Some(window) = target.get_webview_window(&label) else {
+        on_main_thread(move |app| {
+            let Some(window) = app.get_webview_window(&label) else {
                 return;
             };
             let Some(scale) = capture_scale(&window, &bounds) else {
@@ -1572,11 +1622,8 @@ fn request_viewer_window(app: &AppHandle, initial_file: Option<String>) {
     // Hop off this thread before reaching for the main one: from the window
     // procedure `run_on_main_thread` would run inline (see above), and the
     // sender has to be released promptly so it can exit.
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        let app = handle.clone();
-        let _ = handle.run_on_main_thread(move || drain_viewer_window_requests(&app));
-    });
+    // Before `setup` this posts nothing, and `setup` drains the queue itself.
+    std::thread::spawn(|| on_main_thread(drain_viewer_window_requests));
 }
 
 // Turn queued requests into windows on the main thread, strictly one build at a
@@ -1668,7 +1715,6 @@ fn create_viewer_window(app: &AppHandle, initial_file: Option<String>) -> Result
         let bounds = stagger_window_state(bounds, stagger_index);
         let _ = set_window_bounds(&window, &bounds, settings.expand_borderless_edges);
         schedule_window_bounds_reassert(
-            app,
             window.label().to_string(),
             bounds,
             settings.expand_borderless_edges,
@@ -3274,27 +3320,32 @@ fn window_is_minimized(window: WebviewWindow) -> Result<bool, String> {
 // the window ever having to take focus.
 const MINIMIZE_POLL_INTERVAL: Duration = Duration::from_millis(400);
 
-fn spawn_minimize_watcher(app: &AppHandle, label: String) {
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        let mut last: Option<bool> = None;
-        loop {
-            std::thread::sleep(MINIMIZE_POLL_INTERVAL);
-            let Some(window) = handle.get_webview_window(&label) else {
-                // Window is gone -- so is anything to report on.
-                return;
-            };
-            let Some(iconic) = window_is_iconic(&window) else {
-                return;
-            };
-            if last == Some(iconic) {
-                continue;
-            }
-            last = Some(iconic);
-            // emit_to this one window: each viewer window tracks its own state.
-            let _ = handle.emit_to(label.as_str(), "window-minimized-changed", iconic);
-        }
+// One ticker for every window. It used to watch only `main`, so a slideshow in a 2nd window
+// paused by a minimize never resumed. The thread only keeps time; the polling runs on the
+// main thread (see `APP`).
+fn spawn_minimize_watcher() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(MINIMIZE_POLL_INTERVAL);
+        on_main_thread(poll_minimized_windows);
     });
+}
+
+fn poll_minimized_windows(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let Ok(mut last) = state.last_minimized.lock() else {
+        return;
+    };
+    let windows = app.webview_windows();
+    last.retain(|label, _| windows.contains_key(label));
+    for (label, window) in windows {
+        let Some(iconic) = window_is_iconic(&window) else {
+            continue;
+        };
+        if last.insert(label.clone(), iconic) != Some(iconic) {
+            // To this one window: each viewer window tracks its own state.
+            let _ = app.emit_to(label.as_str(), "window-minimized-changed", iconic);
+        }
+    }
 }
 
 // The viewing log (view_log.rs) is told what a window displays once the picture has
@@ -3384,6 +3435,9 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
+            // Cloned here, on the main thread, and never dropped.
+            let _ = APP.set(app.handle().clone());
+            spawn_minimize_watcher();
             clean_temp_paste_dir(app.handle());
             let settings = load_settings_inner(app.handle());
             let standalone = std::env::var_os(STANDALONE_INSTANCE_ENV).is_some();
@@ -3410,7 +3464,6 @@ pub fn run() {
                             settings.expand_borderless_edges,
                         );
                         schedule_window_bounds_reassert(
-                            app.handle(),
                             window.label().to_string(),
                             staggered,
                             settings.expand_borderless_edges,
@@ -3434,7 +3487,6 @@ pub fn run() {
                         let _ =
                             set_window_bounds(&window, bounds, settings.expand_borderless_edges);
                         schedule_window_bounds_reassert(
-                            app.handle(),
                             window.label().to_string(),
                             *bounds,
                             settings.expand_borderless_edges,
@@ -3442,7 +3494,6 @@ pub fn run() {
                     }
                 }
                 let _ = ensure_window_visible(&window);
-                spawn_minimize_watcher(app.handle(), window.label().to_string());
             }
 
             // Only now can an external open safely build a window: the
