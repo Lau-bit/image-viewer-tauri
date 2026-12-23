@@ -2,10 +2,10 @@
    Design Tokens
 ============================== */
 :root {
-  --bg: #0a0a0a;
-  --accent: #0078d4;
-  --text: #e8e8e8;
-  --text-muted: #888;
+  --bg: var(--s-bg, #0a0a0a);
+  --accent: var(--accent-cyan, #0078d4);
+  --text: var(--s-text, #e8e8e8);
+  --text-muted: var(--s-dim, #888);
   --btn-hover: rgba(255, 255, 255, 0.08);
   --btn-active-bg: rgba(255, 255, 255, 0.14);
   --radius-sm: 4px;
@@ -93,7 +93,7 @@ button:focus {
 
 #btn-close:hover {
   background: #c42b1c !important;
-  color: #fff !important;
+  color: var(--s-text, #fff) !important;
 }
 
 /* ==============================
@@ -212,7 +212,7 @@ body:not(.has-image) #image {
 #drop-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(0, 120, 212, 0.12);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
   border: 2px dashed var(--accent);
   border-radius: 8px;
   display: flex;
@@ -291,7 +291,7 @@ body.edge-nav-active.has-image .edge-nav {
 .edge-nav-arrow {
   font-size: 44px;
   line-height: 1;
-  color: #fff;
+  color: var(--s-text, #fff);
   opacity: 0;
   transition: opacity 0.15s ease, transform 0.15s ease;
   text-shadow: 0 1px 5px rgba(0, 0, 0, 0.7);
@@ -323,7 +323,7 @@ body.edge-nav-visible .edge-nav:hover .edge-nav-arrow {
 #btn-open-empty {
   background: var(--accent);
   border: none;
-  color: #fff;
+  color: var(--lens-ink, #fff);
   font-size: 13px;
   padding: 7px 18px;
   border-radius: var(--radius-sm);
@@ -331,7 +331,7 @@ body.edge-nav-visible .edge-nav:hover .edge-nav-arrow {
 }
 
 #btn-open-empty:hover {
-  background: #106ebe;
+  background: var(--view-bright, #106ebe);
 }
 
 /* ==============================
@@ -368,7 +368,7 @@ body.edge-nav-visible .edge-nav:hover .edge-nav-arrow {
 }
 
 .toggle-btn.active {
-  color: var(--text) !important;
+  color: var(--lens-ink, var(--text)) !important;
   background: var(--accent) !important;
 }
 
@@ -385,7 +385,7 @@ body.edge-nav-visible .edge-nav:hover .edge-nav-arrow {
   left: 50%;
   transform: translateX(-50%);
   margin-bottom: 4px;
-  background: #1a1a1a;
+  background: var(--s-panel, #1a1a1a);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: var(--radius-sm);
   padding: 3px;
@@ -419,7 +419,7 @@ body.edge-nav-visible .edge-nav:hover .edge-nav-arrow {
 }
 
 #slideshow-dropdown button.active {
-  color: var(--text);
+  color: var(--lens-ink, var(--text));
   background: var(--accent);
 }
 
@@ -516,7 +516,7 @@ body.has-image #position-display {
 ============================== */
 #context-menu {
   position: fixed;
-  background: #1a1a1a;
+  background: var(--s-panel, #1a1a1a);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: var(--radius-sm);
   padding: 3px;
@@ -601,7 +601,7 @@ body.has-image #position-display {
   right: 12px;
   bottom: 42px;
   width: min(560px, calc(100vw - 24px));
-  background: rgba(16, 16, 16, 0.96);
+  background: color-mix(in srgb, var(--s-bg, rgb(16, 16, 16)) 96%, transparent);
   border: 1px solid rgba(255, 255, 255, 0.14);
   border-radius: var(--radius-sm);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.45);
@@ -690,7 +690,7 @@ body.has-image #position-display {
 }
 
 .debug-summary-key {
-  color: #8ab4f8;
+  color: var(--view-bright, #8ab4f8);
   white-space: nowrap;
 }
 
@@ -707,7 +707,7 @@ body.has-image #position-display {
   font-family: Consolas, 'Cascadia Mono', monospace;
   font-size: 11px;
   line-height: 1.42;
-  color: #d6d6d6;
+  color: var(--s-soft, #d6d6d6);
 }
 
 .debug-row {
@@ -726,7 +726,7 @@ body.has-image #position-display {
 .debug-time,
 .debug-category,
 .debug-action {
-  color: #888;
+  color: var(--s-mute, #888);
   white-space: nowrap;
 }
 
@@ -736,19 +736,19 @@ body.has-image #position-display {
 }
 
 .debug-action {
-  color: #8ab4f8;
+  color: var(--view-bright, #8ab4f8);
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .debug-message {
-  color: #e6e6e6;
+  color: var(--s-text, #e6e6e6);
   min-width: 0;
   overflow-wrap: anywhere;
 }
 
 .debug-event-name {
-  color: #777;
+  color: var(--s-mute, #777);
   font-size: 10px;
   padding-left: 149px;
   margin-top: 1px;
@@ -756,7 +756,7 @@ body.has-image #position-display {
 }
 
 .debug-data-label {
-  color: #888;
+  color: var(--s-mute, #888);
   font-size: 10px;
   margin-top: 5px;
   padding-left: 149px;
@@ -849,7 +849,7 @@ body.ui-hidden #debug-console.open {
   position: fixed;
   bottom: 32px;
   right: 8px;
-  background: #1c1c1c;
+  background: var(--s-panel2, #1c1c1c);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: var(--radius-sm);
   padding: 4px 0;
@@ -939,7 +939,7 @@ body.ui-hidden #debug-console.open {
   left: 50%;
   transform: translateX(-50%);
   margin-bottom: 4px;
-  background: #1a1a1a;
+  background: var(--s-panel, #1a1a1a);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: var(--radius-sm);
   padding: 3px;
@@ -1036,7 +1036,7 @@ body.ui-hidden #debug-console.open {
   position: fixed;
   right: 6px;
   bottom: 34px;
-  background: #1a1a1a;
+  background: var(--s-panel, #1a1a1a);
   border: 1px solid rgba(255, 255, 255, 0.1);
   border-radius: var(--radius-sm);
   padding: 4px 0;
@@ -1119,7 +1119,7 @@ body.ui-hidden #debug-console.open {
 
 .folder-mode-tab.current-mode {
   background: #2f6f45;
-  color: #fff;
+  color: var(--s-text, #fff);
   box-shadow: inset 0 0 0 1px #74d18e;
 }
 
@@ -1129,7 +1129,7 @@ body.ui-hidden #debug-console.open {
 }
 
 .folder-mode-tab.current-mode:hover {
-  color: #fff;
+  color: var(--s-text, #fff);
 }
 
 .folder-section {

@@ -9,7 +9,12 @@
              script-src 'self';
              img-src 'self' data: asset: http://asset.localhost blob:;">
   <title>Image Viewer</title>
+  <!-- Before the first paint; see themes.js. -->
+  <script src="themes.js" data-prefix="imageviewer"
+    data-original="#0a0a0a #161616 #242424 #333333 #e8e8e8 #888888"
+    data-original-colours="#0078d4 #8ab4f8 #888888 #e8e8e8 #74d18e"></script>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="themes.css">
 </head>
 <body class="app-starting">
 
@@ -136,6 +141,10 @@
 
   <!-- Settings panel -->
   <div id="settings-panel">
+    <details class="style-section">
+      <summary>Style</summary>
+      <div id="style-picker"></div>
+    </details>
     <div class="settings-section-title">Window</div>
     <label class="settings-option" title="On: the first window opened is special — its own saved position, the startup slideshow, and App Launcher's ✕ Media leaves it open. Off: every window works like a 2nd+ window.">
       <input type="checkbox" id="setting-special-first-window">

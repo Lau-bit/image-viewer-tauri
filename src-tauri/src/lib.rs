@@ -1,3 +1,4 @@
+mod shared_style;
 mod sidecar_lock;
 mod view_log;
 use sidecar_lock::SidecarLock;
@@ -3507,7 +3508,9 @@ pub fn run() {
 
             Ok(())
         })
+        .plugin(shared_style::init())
         .invoke_handler(tauri::generate_handler![
+            shared_style::shared_style_pick,
             adjust_window_borderless_edges,
             allow_image_asset,
             cleanup_pasted_file,
