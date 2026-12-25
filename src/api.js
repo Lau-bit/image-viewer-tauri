@@ -258,6 +258,11 @@ window.imageAPI = {
     invoke('scan_categorized_root', { root, force, scanId }),
   getCategorizedState: () => invoke('get_categorized_state'),
   setCategorizedState: (root, categoryFilter) => invoke('set_categorized_state', { root, categoryFilter }),
+  setImageLabel: (root, path, field, value) => invoke('set_image_label', { root, path, field, value }),
+  // Labels of the images in these folders, where the library knows them.
+  getKnownLabels: (root, folders) => invoke('get_known_labels', { root, folders }),
+  getViewSettings: () => invoke('get_view_settings'),
+  setViewSettings: view => invoke('set_view_settings', { view }),
   setImageCategory: (root, path, category) => invoke('set_image_category', { root, path, category }),
 
   getMultiFolders: () => invoke('get_multi_folders'),

@@ -1,4 +1,5 @@
 mod shared_style;
+mod media_labels;
 mod sidecar_lock;
 mod view_log;
 use sidecar_lock::SidecarLock;
@@ -102,6 +103,7 @@ struct FolderCacheEntry {
 struct CategorizedCacheEntry {
     created_at: Instant,
     sidecar_modified: Option<SystemTime>,
+    labels_version: i64,
     view: CategorizedRootView,
 }
 
@@ -172,6 +174,12 @@ struct Settings {
     categorized_root: Option<String>,
     #[serde(default)]
     categorized_category_filter: Option<Vec<String>>,
+    // What is shown, blurred or hidden when a window opens (`media-filter.js` knows its fields). None = Safe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup_view: Option<serde_json::Value>,
+    // The ticked categories have been carried over to the new types.
+    #[serde(default)]
+    types_ticked: bool,
     #[serde(default)]
     multi_folders: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +205,8 @@ impl Default for Settings {
             last_file: None,
             categorized_root: None,
             categorized_category_filter: None,
+            startup_view: None,
+            types_ticked: false,
             multi_folders: Vec::new(),
             window: None,
             first_window: None,
@@ -437,8 +447,11 @@ struct CategorizedCategoryView {
 #[serde(rename_all = "camelCase")]
 struct CategorizedImageView {
     path: String,
+    // The type it is listed under (`media_labels::Labels::of`).
     category: String,
     modified_ms: u64,
+    #[serde(flatten)]
+    label: media_labels::Label,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -447,6 +460,8 @@ struct CategorizedRootView {
     root: String,
     categories: Vec<CategorizedCategoryView>,
     images: Vec<CategorizedImageView>,
+    // Every type there is, once images are sorted by type; empty while the older categories are listed.
+    types: Vec<String>,
 }
 
 // Streamed to the requesting window while a scan runs, so a large library can
@@ -464,6 +479,7 @@ struct CategorizedScanProgress {
     total: usize,
     images: Vec<CategorizedImageView>,
     categories: Vec<CategorizedCategoryView>,
+    types: Vec<String>,
     done: bool,
 }
 
@@ -546,11 +562,10 @@ fn save_categorized_hash_cache(
 }
 
 fn build_categorized_categories(
-    sidecar: &CategorizerSidecar,
+    names: &[String],
     category_counts: &HashMap<String, usize>,
 ) -> Vec<CategorizedCategoryView> {
-    sidecar
-        .categories
+    names
         .iter()
         .filter_map(|name| {
             let count = *category_counts.get(name).unwrap_or(&0);
@@ -673,6 +688,8 @@ fn scan_categorized_root_blocking(
     let root_path = PathBuf::from(&root);
     let sidecar_path = root_path.join(CATEGORIZER_SIDECAR_FILE_NAME);
     let sidecar = read_sidecar(&sidecar_path)?;
+    let labels = media_labels::load(&root_path)?;
+    let category_names = labels.list(&sidecar.categories);
 
     let mut candidates = Vec::new();
     collect_categorized_candidates(&root_path, 0, &mut candidates)?;
@@ -712,7 +729,8 @@ fn scan_categorized_root_blocking(
                 scanned,
                 total,
                 images: batch,
-                categories: build_categorized_categories(&sidecar, category_counts),
+                categories: build_categorized_categories(&category_names, category_counts),
+                types: labels.types.clone(),
                 done,
             },
         );
@@ -724,6 +742,7 @@ fn scan_categorized_root_blocking(
             root,
             categories: Vec::new(),
             images,
+            types: labels.types.clone(),
         });
     }
 
@@ -788,6 +807,7 @@ fn scan_categorized_root_blocking(
 
         for hashed in receiver {
             scanned += 1;
+            let label = hashed.category.map(|filed| labels.of(hashed.hash.as_deref(), Some(&filed)));
             if let Some(hash) = hashed.hash {
                 fresh_hashes.insert(
                     hashed.path.clone(),
@@ -798,12 +818,13 @@ fn scan_categorized_root_blocking(
                     },
                 );
             }
-            if let Some(category) = hashed.category {
+            if let Some((category, label)) = label {
                 *category_counts.entry(category.clone()).or_insert(0) += 1;
                 let view = CategorizedImageView {
                     path: hashed.path,
                     category,
                     modified_ms: hashed.modified_ms,
+                    label,
                 };
                 batch.push(view.clone());
                 images.push(view);
@@ -830,12 +851,13 @@ fn scan_categorized_root_blocking(
         save_categorized_hash_cache(app, &root, fresh_hashes);
     }
 
-    let categories = build_categorized_categories(&sidecar, &category_counts);
+    let categories = build_categorized_categories(&category_names, &category_counts);
 
     Ok(CategorizedRootView {
         root,
         categories,
         images,
+        types: labels.types.clone(),
     })
 }
 
@@ -852,11 +874,13 @@ async fn scan_categorized_root(
     let sidecar_modified = fs::metadata(&sidecar_path)
         .and_then(|meta| meta.modified())
         .ok();
+    let labels_version = media_labels::version(Path::new(&root));
 
     if !force.unwrap_or(false) {
         if let Ok(cache) = state.categorized_cache.lock() {
             if let Some(entry) = cache.get(&root) {
                 if entry.sidecar_modified == sidecar_modified
+                    && entry.labels_version == labels_version
                     && entry.created_at.elapsed() < CATEGORIZED_CACHE_TTL
                 {
                     // Returned whole from the in-process cache, so no progress
@@ -886,6 +910,7 @@ async fn scan_categorized_root(
             CategorizedCacheEntry {
                 created_at: Instant::now(),
                 sidecar_modified,
+                labels_version,
                 view: view.clone(),
             },
         );
@@ -2915,6 +2940,93 @@ async fn set_categorized_state(
     .await
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ViewSettings {
+    startup_view: Option<serde_json::Value>,
+    #[serde(default)]
+    types_ticked: bool,
+}
+
+#[tauri::command]
+async fn get_view_settings(app: AppHandle) -> ViewSettings {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = load_settings_inner(&app);
+        ViewSettings { startup_view: settings.startup_view, types_ticked: settings.types_ticked }
+    })
+    .await
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn set_view_settings(app: AppHandle, state: tauri::State<'_, AppState>, view: ViewSettings) -> Result<(), String> {
+    run_locked(&state.settings_lock, move || {
+        let mut settings = load_settings_inner(&app);
+        settings.startup_view = view.startup_view;
+        settings.types_ticked = view.types_ticked;
+        save_settings_inner(&app, &settings)
+    })
+    .await
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KnownLabel {
+    path: String,
+    #[serde(flatten)]
+    label: media_labels::Label,
+}
+
+// The labels of the images lying directly in `folders`, as far as the last scan of `root` met them. Asked for
+// after a picture is on screen, so that opening one never waits for a library to be read.
+#[tauri::command]
+async fn get_known_labels(app: AppHandle, root: String, folders: Vec<String>) -> Result<Vec<KnownLabel>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let folders: std::collections::HashSet<String> = folders.iter().map(|folder| folder.trim_end_matches(['\\', '/']).to_lowercase()).collect();
+        let files: Vec<(String, String)> = load_categorized_hash_cache(&app)
+            .roots
+            .remove(&root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(path, _)| Path::new(path).parent().is_some_and(|dir| folders.contains(&dir.to_string_lossy().to_lowercase())))
+            .map(|(path, entry)| (path, entry.hash))
+            .collect();
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let labels = media_labels::load(Path::new(&root))?;
+        let sidecar = read_sidecar(&Path::new(&root).join(CATEGORIZER_SIDECAR_FILE_NAME))?;
+        Ok(files
+            .into_iter()
+            .map(|(path, hash)| {
+                let filed = sidecar.images.get(&hash).and_then(|record| record.category.as_deref());
+                KnownLabel { label: labels.of(Some(&hash), filed).1, path }
+            })
+            .collect())
+    })
+    .await
+    .map_err(|error| format!("Reading the labels failed: {error}"))?
+}
+
+// Sets the NSFW level or the type of one image, by the user's hand.
+#[tauri::command]
+async fn set_image_label(root: String, path: String, field: String, value: String) -> Result<media_labels::Before, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let inside = match (fs::canonicalize(&root), fs::canonicalize(&path)) {
+            (Ok(root), Ok(path)) => path.starts_with(root),
+            _ => false,
+        };
+        if !inside {
+            return Err(format!("{path} is not in the library {root}."));
+        }
+        let size = fs::metadata(&path).map_err(|error| format!("Failed to read {path}: {error}"))?.len();
+        let hash = categorizer_hash_file(Path::new(&path), size)?;
+        media_labels::set(Path::new(&root), "image-viewer-tauri", &hash, &field, &value, None)
+    })
+    .await
+    .map_err(|error| format!("Failed to set the label: {error}"))?
+}
+
 #[tauri::command]
 async fn get_multi_folders(app: AppHandle) -> Vec<String> {
     tauri::async_runtime::spawn_blocking(move || load_settings_inner(&app).multi_folders)
@@ -3536,6 +3648,10 @@ pub fn run() {
             set_categorized_state,
             set_editor_path,
             set_image_category,
+            set_image_label,
+            get_known_labels,
+            get_view_settings,
+            set_view_settings,
             set_last_file,
             set_multi_folders,
             set_window_square_corners,

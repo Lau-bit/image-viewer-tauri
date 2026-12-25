@@ -70,6 +70,15 @@ const state = {
   categorizedCategories: [],
   categorizedCategoryFilter: new Set(),
   categorizedImages: [],
+  // Every type the library is sorted by; empty while the older single categories are listed.
+  types: [],
+  // What is shown, blurred or left out.
+  view: mediaFilter.normalize(null),
+  // In plain folders: what the library knows about their images, and the answer still on its way.
+  knownLabels: new Map(),
+  labelsPending: null,
+  // The picture the user opened, as opposed to one browsing led to.
+  openedKey: null,
   // Whether the current categorized root has been scanned in this window yet.
   // A fresh window (e.g. a 2nd instance) starts in categorized mode without
   // having scanned, so opening the folder panel must kick off the scan instead
@@ -1138,6 +1147,8 @@ async function loadFile(filePath, { temporary = false, fromRandom = false, index
   debugState.counters.loadAttempts++;
   debugLog('load:start', { filePath, temporary, sequence }, { action: loadAction });
 
+  // What the user opened is shown as it is; what browsing leads to goes by the view.
+  if (how === 'open' || temporary) state.openedKey = fileKey(filePath);
   state.filePath = filePath;
   state.fileBacked = true;
   // Move the cursor with the path, synchronously, when the caller already knows
@@ -1193,6 +1204,7 @@ async function loadFile(filePath, { temporary = false, fromRandom = false, index
 
   const previousFileUrl = currentFileUrl;
   currentFileUrl = fileUrl;
+  syncVeil();
   displayedMedia = { path: filePath, temporary, how };
   image.src = fileUrl;
   debugLog('load:image-src-set', { sequence, src: shortPath(fileUrl) });
@@ -1336,7 +1348,8 @@ function setRandomKnownFiles(files) {
 }
 
 function buildRandomOrder(files, currentFile = state.filePath) {
-  const unique = uniqueFiles(files);
+  const all = uniqueFiles(files);
+  const unique = all.filter(file => !leftOutOfShuffle(file) || fileKey(file) === fileKey(currentFile));
   const currentKey = fileKey(currentFile);
   const hasCurrent = unique.some(file => fileKey(file) === currentKey);
   const remaining = unique.filter(file => fileKey(file) !== currentKey);
@@ -1344,7 +1357,7 @@ function buildRandomOrder(files, currentFile = state.filePath) {
 
   state.randomOrder = hasCurrent ? [currentFile, ...shuffled] : shuffled;
   state.randomIndex = hasCurrent ? 0 : -1;
-  setRandomKnownFiles(unique);
+  setRandomKnownFiles(all);
 }
 
 function syncRandomizeButton() {
@@ -1549,6 +1562,7 @@ function noteNavigatedForSlideshow(advanced) {
 }
 
 async function navigateNext() {
+  if (state.labelsPending) await state.labelsPending;
   if (!state.folderFiles.length) return false;
   const now = performance.now();
   lastNavigationBlockedByThrottle = false;
@@ -1569,6 +1583,10 @@ async function navigateNext() {
 }
 
 function navigatePrev() {
+  if (state.labelsPending) {
+    state.labelsPending.then(navigatePrev);
+    return true;
+  }
   if (!state.folderFiles.length) return false;
   const now = performance.now();
   lastNavigationBlockedByThrottle = false;
@@ -1786,7 +1804,7 @@ function persistMultiFolders() {
 }
 
 function recomputeMultiFolderFiles() {
-  return applyAggregatedFolderFiles(state.multiImages);
+  return applyAggregatedFolderFiles(state.multiImages.filter(image => mayBrowseTo(image.path)));
 }
 
 async function enterMultiMode({ loadSequence: sequence = null } = {}) {
@@ -1820,6 +1838,7 @@ async function enterMultiMode({ loadSequence: sequence = null } = {}) {
   state.multiImages = images;
   setActiveFolderMode('multi');
   renderFolderButton();
+  loadKnownLabels(folders);
   const filtered = recomputeMultiFolderFiles();
   return newestFile(filtered);
 }
@@ -1938,6 +1957,154 @@ async function reloadMultiFolderFiles(onResult) {
   }
 }
 
+// --- View: what is shown, blurred or left out (media-filter.js) ---
+//
+// It decides what browsing leads to. A picture the user opens is always shown, and so is one no library knows:
+// this is the app that opens any image on the machine.
+
+// The type of an image nobody has sorted. Also media_labels.rs.
+const NO_TYPE = 'Not sorted yet';
+let viewSettings = { startupView: null, typesTicked: false };
+
+// Among the older categories, one that only named an NSFW level is not listed: its level decides.
+const isLevelOnly = image => !state.types.length && image.category === NO_TYPE;
+
+function inLibraryView(image) {
+  return (state.categorizedCategoryFilter.has(image.category) || isLevelOnly(image))
+    && mediaFilter.decide(image, state.view) !== 'hide';
+}
+
+// The library's word on a path, or null. Built once per set of images: asked for every file of a deck.
+let labelIndexSource = null;
+let labelIndex = new Map();
+function labelFor(path) {
+  if (state.mode === 'categorized') {
+    if (labelIndexSource !== state.categorizedImages) {
+      labelIndexSource = state.categorizedImages;
+      labelIndex = new Map(state.categorizedImages.map(image => [fileKey(image.path), image]));
+    }
+    return labelIndex.get(fileKey(path)) || null;
+  }
+  return state.knownLabels.get(fileKey(path)) || null;
+}
+
+const isOpened = path => state.openedKey === fileKey(path);
+
+// In plain folders only what is known to be left out is: an image still waiting for its full check is shown.
+function mayBrowseTo(path) {
+  const label = labelFor(path);
+  if (!label || isOpened(path) || mediaFilter.levelOf(label) === 'not checked') return true;
+  return mediaFilter.decide(label, state.view) !== 'hide';
+}
+
+// A shuffled library leaves out what is not fully checked instead of blurring half of it.
+function leftOutOfShuffle(path) {
+  if (state.mode !== 'categorized') return false;
+  const label = labelFor(path);
+  return !!label && mediaFilter.decide(label, state.view, { random: true }) === 'hide';
+}
+
+function syncVeil() {
+  const label = state.filePath && !isOpened(state.filePath) ? labelFor(state.filePath) : null;
+  const plainFolder = state.mode !== 'categorized' && mediaFilter.levelOf(label) === 'not checked';
+  document.body.classList.toggle('is-veiled', !!label && !plainFolder && mediaFilter.byLevel(label, state.view) !== 'show');
+}
+
+// Asked for once the folder's pictures are listed; arrow keys wait for the answer, opening does not.
+function loadKnownLabels(folders) {
+  const root = state.categorizedRoot;
+  const inside = root ? folders.filter(folder => `${fileKey(folder)}\\`.startsWith(`${fileKey(root)}\\`)) : [];
+  state.knownLabels = new Map();
+  if (!inside.length) return;
+  const asked = window.imageAPI.getKnownLabels(root, inside).then(found => {
+    if (state.labelsPending !== asked) return;
+    state.knownLabels = new Map(found.map(image => [fileKey(image.path), image]));
+    if (state.mode === 'multi') {
+      recomputeMultiFolderFiles();
+      resyncRandomOrderAfterFilterChange();
+      syncVeil();
+    }
+  }).catch(error => {
+    console.error('Reading the labels failed:', error);
+    showToast('NSFW labels could not be read for this folder');
+  }).finally(() => {
+    if (state.labelsPending === asked) state.labelsPending = null;
+  });
+  state.labelsPending = asked;
+}
+
+// The first time images are sorted by type, what was ticked among the older categories is carried over.
+function noteTypes(types) {
+  state.types = Array.isArray(types) ? types : [];
+  if (!state.types.length || viewSettings.typesTicked) return;
+  if (categorizedCategoryFilterExplicit) {
+    const now = mediaFilter.carryOver(state.categorizedCategoryFilter, state.types);
+    state.categorizedCategoryFilter = new Set(now.names);
+    if (now.text) {
+      state.view = mediaFilter.change(state.view, { text: now.text });
+      viewSettings.startupView = mediaFilter.change(mediaFilter.normalize(viewSettings.startupView), { text: now.text });
+    }
+  }
+  viewSettings.typesTicked = true;
+  window.imageAPI.setViewSettings(viewSettings).catch(() => {});
+  syncViewPanel();
+}
+
+// Rebuild the deck after the view changed. The picture on screen stays if it still belongs.
+function applyView() {
+  syncViewPanel();
+  if (state.mode === 'categorized' || state.mode === 'multi') {
+    const files = state.mode === 'categorized' ? recomputeCategorizedFolderFiles() : recomputeMultiFolderFiles();
+    if (state.filePath && !isOpened(state.filePath) && !containsFile(files, state.filePath)) {
+      if (files.length) loadFile(newestFile(files));
+      else showToast('View leaves no images here');
+    } else {
+      resyncRandomOrderAfterFilterChange();
+    }
+  }
+  syncVeil();
+}
+
+const btnView = document.getElementById('btn-view');
+const viewPanel = document.getElementById('view-panel');
+const viewControls = mediaViewPanel.create(viewPanel, {
+  classes: { row: 'category-checkbox-row view-row', select: 'view-select', group: 'view-group', title: 'context-menu-title', preset: 'folder-mode-tab', button: 'settings-button' },
+  onChange: changes => {
+    state.view = mediaFilter.change(state.view, changes);
+    applyView();
+  },
+  onSave: async () => {
+    viewSettings.startupView = mediaFilter.normalize(state.view);
+    await window.imageAPI.setViewSettings(viewSettings).catch(error => showToast(errorText(error)));
+    syncViewPanel();
+    showToast('New windows open with this view');
+  },
+});
+
+function syncViewPanel() {
+  btnView.textContent = mediaViewPanel.summary(state.view);
+  viewControls.sync(state.view, viewSettings.startupView);
+}
+
+function setViewPanelOpen(open) {
+  viewPanel.classList.toggle('open', open);
+  btnView.setAttribute('aria-expanded', String(open));
+  if (open) setFolderPanelOpen(false);
+}
+
+btnView.addEventListener('click', (e) => {
+  e.stopPropagation();
+  setViewPanelOpen(!viewPanel.classList.contains('open'));
+});
+document.addEventListener('pointerdown', (e) => {
+  if (!viewPanel.contains(e.target) && !btnView.contains(e.target)) setViewPanelOpen(false);
+});
+// B held: see through the blur.
+document.addEventListener('keyup', (e) => {
+  if (e.key === 'b' || e.key === 'B') document.body.classList.remove('reveal-held');
+});
+window.addEventListener('blur', () => document.body.classList.remove('reveal-held'));
+
 // --- Categorized root mode ---
 
 function renderCategorizedRootRow() {
@@ -1997,7 +2164,7 @@ function persistCategorizedState() {
 }
 
 function recomputeCategorizedFolderFiles() {
-  const filtered = state.categorizedImages.filter(image => state.categorizedCategoryFilter.has(image.category));
+  const filtered = state.categorizedImages.filter(inLibraryView);
   return applyAggregatedFolderFiles(filtered);
 }
 
@@ -2010,7 +2177,7 @@ function recomputeCategorizedFolderFiles() {
 // honoured as-is; a default-all filter accepts anything.
 function usableImagesFromPartialScan(images) {
   const allowed = categorizedCategoryFilterExplicit ? state.categorizedCategoryFilter : null;
-  return allowed ? images.filter(image => allowed.has(image.category)) : images;
+  return images.filter(image => (!allowed || allowed.has(image.category) || isLevelOnly(image)) && mediaFilter.decide(image, state.view) !== 'hide');
 }
 
 // Whether a scan's results should still drive the viewer.
@@ -2102,6 +2269,7 @@ async function enterCategorizedMode(root, { loadSequence: sequence = null, force
       state.categorizedImages = scan.images;
       state.categorizedCategories = scan.categories;
       state.categorizedScanned = true;
+      noteTypes(scan.types);
 
       const availableNames = new Set(scan.categories.map(category => category.name));
       const persisted = [...state.categorizedCategoryFilter].filter(name => availableNames.has(name));
@@ -2283,6 +2451,45 @@ async function categorizeImage(path, category) {
   showToast(`Moved to ${category} — hidden`);
 }
 
+function appendLabelChoices(heading, choices, current, field, path) {
+  const title = document.createElement('div');
+  title.className = 'context-menu-title';
+  title.textContent = heading;
+  ctxCategorizeSection.append(title);
+  for (const [value, label] of choices) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.classList.toggle('current', value === current);
+    const name = document.createElement('span');
+    name.textContent = label;
+    const mark = document.createElement('span');
+    mark.textContent = value === current ? '✓' : '';
+    btn.append(name, mark);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setContextMenuOpen(false);
+      if (value !== current) setLabelByHand(path, field, value, label);
+    });
+    ctxCategorizeSection.append(btn);
+  }
+}
+
+async function setLabelByHand(path, field, value, label) {
+  try {
+    await window.imageAPI.setImageLabel(state.categorizedRoot, path, field, value);
+  } catch (error) {
+    showToast(errorText(error));
+    return;
+  }
+  const image = categorizedImageEntry(path);
+  if (image && field === 'type') applyLocalCategoryChange(path, value);
+  else if (image) image[field] = value;
+  // Set on the picture itself, it is no longer simply one the user opened.
+  if (state.openedKey === fileKey(path)) state.openedKey = null;
+  applyView();
+  showToast(`Set to ${label}`);
+}
+
 // Rebuild the "Move to category" portion of the right-click menu for `path`.
 // Only shown when browsing a categorized root; lists every known category and
 // marks the image's current one.
@@ -2296,7 +2503,14 @@ function buildCategorizeMenu(path) {
 
   const title = document.createElement('div');
   title.className = 'context-menu-title';
-  title.textContent = 'Move to category';
+  title.textContent = state.types.length ? 'Set type' : 'Move to category';
+  appendLabelChoices('NSFW level', mediaFilter.LEVELS.filter(([key]) => !['unsure', 'not checked'].includes(key)), mediaFilter.levelOf(categorizedImageEntry(path)), 'level', path);
+  if (state.types.length) {
+    appendLabelChoices('Set type', state.types.filter(name => name !== NO_TYPE).map(name => [name, name]), categoryForPath(path), 'type', path);
+    return;
+  }
+  // Filed under a category that only names its level: that is set above.
+  if (categoryForPath(path) === NO_TYPE) return;
   ctxCategorizeSection.append(title);
 
   if (!state.categorizedCategories.length) {
@@ -3730,6 +3944,11 @@ document.addEventListener('keydown', async (e) => {
       break;
     }
 
+    case (e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.altKey: {
+      document.body.classList.add('reveal-held');
+      break;
+    }
+
     case e.key === 'c' && e.ctrlKey && !e.shiftKey: {
       e.preventDefault();
       copyToClipboard();
@@ -3915,6 +4134,10 @@ async function loadPersistedCategorizedState() {
     state.categorizedCategoryFilter = new Set();
     categorizedCategoryFilterExplicit = false;
   }
+  const saved = await window.imageAPI.getViewSettings().catch(() => null);
+  viewSettings = { startupView: saved?.startupView ?? null, typesTicked: !!saved?.typesTicked };
+  state.view = mediaFilter.normalize(viewSettings.startupView);
+  syncViewPanel();
 }
 
 async function loadPersistedMultiFolders() {

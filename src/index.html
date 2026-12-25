@@ -101,6 +101,10 @@
           </div>
         </div>
       </div>
+      <div id="view-wrapper">
+        <button id="btn-view" aria-expanded="false" aria-controls="view-panel">View</button>
+        <div id="view-panel" role="group" aria-label="View"></div>
+      </div>
       <button id="btn-reset" title="Reset view (X)">&#x2715;</button>
       <button id="btn-randomize" class="toggle-btn" title="Shuffle arrow-key browsing (slideshows always shuffle)">&#x21C4;</button>
       <button id="btn-true-size" class="toggle-btn" title="Natural size (T)">&#x22A1;</button>
@@ -212,6 +216,8 @@
 
   <script src="UTIF.js"></script>
   <script src="api.js"></script>
+  <script src="media-filter.js"></script>
+  <script src="media-view-panel.js"></script>
   <script src="renderer.js"></script>
 </body>
 </html>
