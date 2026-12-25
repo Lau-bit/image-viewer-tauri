@@ -8,12 +8,18 @@
 // "Original" sets NO tokens, so the page falls back to exactly the colours it always
 // had. Anything else sets the tokens on <html>. A new rule needs the same shape, or a
 // name that :root points at a token: a bare hex is a colour no style reaches.
-// Colours that MEAN something (running, error, warning, category) are deliberately bare.
+// Colours that MEAN something never take the highlight. Done, warning and failed have their
+// own tokens, --status-ok/-warn/-error, matched to it in strength; the rest stay bare.
 //
 // The same style in every app: each app has a small Rust plugin (shared_style.rs) that
 // keeps the pick in one file and tells every open window when it changes. Surface and
 // highlight are linked separately, so an app can follow the greys and keep a colour of
 // its own. Without the plugin (a browser preview) picks stay in localStorage.
+//
+// The highlight "By category" gives each app the colour of what it is FOR, so an app that
+// only stands ready does not shine like the one being worked in. The defaults are
+// CATEGORIES and APPS below; App Launcher's colour panel changes both while the apps run
+// (categories.json beside the shared pick), without a rebuild.
 //
 // Loaded in <head>, blocking, so a chosen style is there before the first paint. What
 // differs per app is on the <script> tag:
@@ -79,10 +85,92 @@
   };
   const alpha = (hex, a) => `rgba(${channels(hex).join(', ')}, ${a})`;
 
-  const scheme = (id, name, note, c) => {
+  // --------------------------------------------------------- matched status
+  // Done, warning and failed, as strong as the highlight they stand beside. The hue
+  // carries the meaning, so it only moves inside its band: a little towards the highlight
+  // when that is far off, away from it when it is close. OKLCH, because equal steps there
+  // look equal. A page asks for them as var(--status-ok, #original).
+  const STATUS = {
+    ok: { light: 0.77, chroma: 0.17, hue: 146, band: [130, 151], step: 0.01 },
+    warn: { light: 0.83, chroma: 0.16, hue: 86, band: [80, 98], step: 0.01 },
+    error: { light: 0.66, chroma: 0.2, hue: 24, band: [17, 28], step: -0.01 },
+  };
+  const APART = 0.15;       // OKLab distance from the highlight…
+  const APART_DEUT = 0.08;  // …and as red-green colour blind eyes see the two
+  const PALE = 0.13;        // chroma: below this it is a pastel
+  const DARK = 0.2;         // luminance: 4:1 on an Onyx +2 panel
+  const times = (rows, v) => rows.map(row => row.reduce((sum, n, i) => sum + n * v[i], 0));
+  const toLinear = hex => channels(hex).map(n => n / 255)
+    .map(n => (n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4));
+  const luminance = hex => toLinear(hex).reduce((sum, n, i) => sum + n * [0.2126, 0.7152, 0.0722][i], 0);
+  const toLab = rgb => times([
+    [0.2104542553, 0.793617785, -0.0040720468],
+    [1.9779984951, -2.428592205, 0.4505937099],
+    [0.0259040371, 0.7827717662, -0.808675766],
+  ], times([
+    [0.4122214708, 0.5363325363, 0.0514459929],
+    [0.2119034982, 0.6806995451, 0.1073969566],
+    [0.0883024619, 0.2817188376, 0.6299787005],
+  ], rgb).map(n => Math.cbrt(Math.max(0, n))));
+  // Deuteranopia, Machado 2009.
+  const deuteranope = rgb => times([
+    [0.367322, 0.860646, -0.227968], [0.280085, 0.672501, 0.047413], [-0.01182, 0.04294, 0.968881],
+  ], rgb).map(n => Math.min(1, Math.max(0, n)));
+  const distance = (a, b, eyes = rgb => rgb) => {
+    const [x, y] = [a, b].map(hex => toLab(eyes(toLinear(hex))));
+    return Math.hypot(...x.map((n, i) => n - y[i]));
+  };
+  function fromLch(light, chroma, hue) {
+    const turn = hue * Math.PI / 180;
+    const [a, b] = [chroma * Math.cos(turn), chroma * Math.sin(turn)];
+    const rgb = times([
+      [4.0767416621, -3.3077115913, 0.2309699292],
+      [-1.2684380046, 2.6097574011, -0.3413193965],
+      [-0.0041960863, -0.7034186147, 1.707614701],
+    ], times([
+      [1, 0.3963377774, 0.2158037573], [1, -0.1055613458, -0.0638541728], [1, -0.0894841775, -1.291485548],
+    ], [light, a, b]).map(n => n ** 3));
+    // More than a screen can show: the same hue, a little less of it.
+    if (rgb.some(n => n < -0.0005 || n > 1.0005)) return fromLch(light, chroma - 0.002, hue);
+    return `#${rgb.map(n => Math.min(1, Math.max(0, n)))
+      .map(n => (n <= 0.0031308 ? 12.92 * n : 1.055 * n ** (1 / 2.4) - 0.055))
+      .map(n => Math.round(n * 255).toString(16).padStart(2, '0')).join('')}`;
+  }
+  function matched(highlight, { light, chroma, hue, band, step }) {
+    const [, a, b] = toLab(toLinear(highlight));
+    const strength = Math.hypot(a, b);
+    // How far round the circle the highlight is, -180…180. A grey is nowhere on it.
+    const gap = strength < 0.02 ? 180 : (Math.atan2(b, a) * 180 / Math.PI - hue + 540) % 360 - 180;
+    const size = Math.abs(gap);
+    const shift = size < 50 ? -18 : size >= 100 && size < 150 ? 6 : 0;
+    const h = Math.min(band[1], Math.max(band[0], hue + shift * Math.sign(gap || 1)));
+    const c = Math.max(chroma, Math.min(0.2, strength));
+    // Lighter or darker until the two are told apart, but never so far that the colour goes
+    // pale or sinks into the panel. Beside a yellow highlight only the other way helps.
+    const walk = by => {
+      let best = null;
+      for (let i = 0; i < 16; i++) {
+        const hex = fromLch(light + i * by, c, h);
+        const [, x, y] = toLab(toLinear(hex));
+        if (best && (Math.hypot(x, y) < PALE || luminance(hex) < DARK)) break;
+        const apart = Math.min(distance(hex, highlight) / APART, distance(hex, highlight, deuteranope) / APART_DEUT);
+        if (!best || apart > best.apart) best = { hex, apart };
+        if (apart >= 1) break;
+      }
+      return best;
+    };
+    const first = walk(step);
+    if (first.apart >= 1) return first.hex;
+    const second = walk(-step);
+    return second.apart > first.apart ? second.hex : first.hex;
+  }
+
+  // `clear` keeps the mixed shades saturated too: a clear colour whose lighter half has
+  // gone chalky reads as a pastel.
+  const scheme = (id, name, note, c, clear = false) => {
     const dim = hex => mix(hex, '#121212', 0.42);
-    const bright = hex => mix(hex, '#ffffff', 0.55);
-    const quiet = hex => mix(hex, '#8c8c8c', 0.6);
+    const bright = hex => mix(hex, '#ffffff', clear ? 0.72 : 0.55);
+    const quiet = hex => mix(hex, '#8c8c8c', clear ? 0.85 : 0.6);
     const family = (key, hex) => ({
       [`${key}-bright`]: bright(hex),
       [`${key}-well`]: alpha(hex, 0.06),
@@ -108,6 +196,7 @@
         'lens': c.lens, 'lens-text': mix(c.lens, '#ffffff', 0.78), 'lens-dim': dim(c.lens),
         'lens-fill': alpha(c.lens, 0.13), 'lens-bright': bright(c.lens), 'lens-ink': '#101010',
         'select': mix(c.view, '#161616', 0.32),
+        ...Object.fromEntries(Object.entries(STATUS).map(([key, base]) => [`status-${key}`, matched(c.view, base)])),
       },
     };
   };
@@ -183,16 +272,75 @@
       { view: '#7ab0ff', dest: '#f0b050', draft: '#7fc8e8', loop: '#a8a8f4', lens: '#e8c880' }),
   ];
 
+  // Clear, saturated colours, one hue neighbourhood each, so a category reads as ONE
+  // colour. These are what the categories use.
+  const clear = (id, name, note, c) => scheme(`clear-${id}`, name, note, c, true);
+  const CLEAR = [
+    clear('blue', 'Blue', 'Clear blue, the calmest of these: under half the brightness of gold',
+      { view: '#3d94ff', dest: '#45aef5', draft: '#62a6e8', loop: '#8590ff', lens: '#6fc3ff' }),
+    clear('cyan', 'Bright cyan', 'Clear cyan',
+      { view: '#12d6f0', dest: '#35b8ff', draft: '#45dcc0', loop: '#6aaeff', lens: '#7fe4f2' }),
+    clear('teal', 'Teal', "Weather's own blue-green",
+      { view: '#20c7b5', dest: '#3fd0d8', draft: '#45cf95', loop: '#4fb8cc', lens: '#64dccb' }),
+    clear('green', 'Green', 'Clear green; close to the green that means "running"',
+      { view: '#35d07a', dest: '#93cc45', draft: '#2ecba0', loop: '#5fc4b0', lens: '#8fe0a0' }),
+    clear('orange', 'Orange', 'Clear orange with amber beside it',
+      { view: '#ff8a1f', dest: '#ffae2b', draft: '#f0a868', loop: '#ff7a55', lens: '#ffc25c' }),
+    clear('pink', 'Pink', 'Hot pink',
+      { view: '#ff5aa8', dest: '#ff7f8f', draft: '#f08cc8', loop: '#d67af5', lens: '#ffa0c0' }),
+    clear('purple', 'Purple', 'Clear purple',
+      { view: '#b277ff', dest: '#9a92ff', draft: '#c48df0', loop: '#e070e8', lens: '#aea2ff' }),
+  ];
+
+  // ------------------------------------------------------------- categories
+  // What an app is for. `colour` is the highlight its apps get until someone picks another.
+  const CATEGORIES = [
+    { id: 'infra', name: 'Infrastructure', note: 'Stands ready until it is needed', colour: 'clear-blue' },
+    { id: 'ambient', name: 'Ambient', note: 'Glanced at, open for hours', colour: 'clear-teal' },
+    { id: 'work', name: 'Work', note: 'What is being worked in right now', colour: 'clear-orange' },
+    { id: 'media', name: 'Media', note: 'Pictures', colour: 'clear-purple' },
+  ];
+
+  // Every app that has the styles, by its data-prefix (the tkinter ones by the name they
+  // give shared_style.Style). A new app goes here, and gets its category's colour.
+  const APPS = {
+    launcher: { name: 'App Launcher', category: 'infra' },
+    cockpit: { name: 'Localhost Cockpit', category: 'infra' },
+    clipboard: { name: 'Clipboard Manager', category: 'infra' },
+    windowcontrol: { name: 'Window Control', category: 'infra' },
+    hermescontrol: { name: 'Hermes Control', category: 'infra' },
+    'screenshot-tool': { name: 'Screenshot Tool', category: 'infra' },
+    'screen-recorder-multi': { name: 'Screen Recorder', category: 'infra' },
+    weather: { name: 'Weather', category: 'ambient' },
+    clock: { name: 'Clock', category: 'ambient' },
+    glance: { name: 'Hardware Monitor', category: 'ambient' },
+    motivation: { name: 'Motivation Daemons', category: 'ambient' },
+    tasks: { name: 'Tasks', category: 'work' },
+    logs: { name: 'Logs', category: 'work' },
+    annotator: { name: 'Screenshot Annotator', category: 'work' },
+    apimaxxer: { name: 'Apimaxxer', category: 'work' },
+    imageviewer: { name: 'Image Viewer', category: 'media' },
+    superviewer: { name: 'Super Image Viewer', category: 'media' },
+    grokimagine: { name: 'Grok Imagine', category: 'media' },
+  };
+
+  // Sets no tokens of its own: apply() looks up the colour this app's category has now.
+  const BY_CATEGORY = {
+    id: 'category', name: 'By category', note: 'Each app in the colour of what it is for', tokens: {}, swatch: [],
+  };
+
   // --------------------------------------------------------- choose and keep
   const KINDS = {
     surface: { list: SURFACES, key: `${prefix}:styleSurface`, ownKey: `${prefix}:styleSurfaceOwn` },
     highlight: {
-      list: [...HIGHLIGHTS, ...NEUTRALS, ...EXTRAS, ...PAIRS],
+      list: [...HIGHLIGHTS, BY_CATEGORY, ...CLEAR, ...NEUTRALS, ...EXTRAS, ...PAIRS],
       key: `${prefix}:styleHighlight`, ownKey: `${prefix}:styleHighlightOwn`,
     },
   };
   const chosen = { surface: 'original', highlight: 'original' };
   const linked = { surface: true, highlight: true };
+  const tokensOn = { surface: {}, highlight: {} };
+  const shown = { surface: 'original', highlight: 'original' };
   let everywhere = window.__SHARED_STYLE__ || null;
 
   const stored = key => { try { return localStorage.getItem(key); } catch { return null; } };
@@ -209,27 +357,60 @@
     return list.find(entry => entry.id === id) || list[0];
   }
 
+  const categoryOf = (app = prefix) => {
+    const moved = everywhere?.categories?.apps?.[app];
+    return CATEGORIES.some(c => c.id === moved) ? moved : APPS[app]?.category || CATEGORIES[0].id;
+  };
+  const colourOf = category => {
+    const id = everywhere?.categories?.colours?.[category];
+    return id !== BY_CATEGORY.id && KINDS.highlight.list.some(h => h.id === id)
+      ? id : CATEGORIES.find(c => c.id === category).colour;
+  };
+  // The style whose tokens are used: "By category" is an answer that depends on the app.
+  const resolve = (kind, entry) => (entry === BY_CATEGORY ? find(kind, colourOf(categoryOf())) : entry);
+
+  function announce(name) {
+    if (window.dispatchEvent && window.CustomEvent) {
+      window.dispatchEvent(new CustomEvent(name, { detail: { ...chosen } }));
+    }
+  }
+
   function apply(kind, id) {
     const next = find(kind, id);
+    const look = resolve(kind, next);
     const root = document.documentElement;
-    for (const token of Object.keys(find(kind, chosen[kind]).tokens)) root.style.removeProperty(`--${token}`);
-    for (const [token, value] of Object.entries(next.tokens)) root.style.setProperty(`--${token}`, value);
-    const changed = chosen[kind] !== next.id;
+    for (const token of Object.keys(tokensOn[kind])) root.style.removeProperty(`--${token}`);
+    for (const [token, value] of Object.entries(look.tokens)) root.style.setProperty(`--${token}`, value);
+    tokensOn[kind] = look.tokens;
+    const changed = chosen[kind] !== next.id || shown[kind] !== look.id;
     chosen[kind] = next.id;
+    shown[kind] = look.id;
     document.querySelectorAll?.(`.style-card[data-kind="${kind}"]`).forEach(card => {
       const on = card.dataset.style === next.id;
       card.classList.toggle('on', on);
       card.setAttribute('aria-checked', String(on));
     });
     // For what CSS cannot reach: a canvas has to be redrawn in the new colours.
-    if (changed && window.dispatchEvent && window.CustomEvent) {
-      window.dispatchEvent(new CustomEvent('stylechange', { detail: { ...chosen } }));
-    }
+    if (changed) announce('stylechange');
+  }
+
+  // Categories come in parts (one colour, one moved app), so they are laid over what is known.
+  function know(next) {
+    const { categories, ...picks } = next;
+    everywhere = { ...everywhere, ...picks };
+    if (!categories) return;
+    const now = everywhere.categories || {};
+    everywhere.categories = {
+      ...now, ...categories,
+      colours: { ...now.colours, ...categories.colours },
+      apps: { ...now.apps, ...categories.apps },
+    };
   }
 
   function publish(pick) {
     const invoke = window.__TAURI__?.core?.invoke;
-    everywhere = { ...everywhere, ...pick };
+    know(pick);
+    announce('sharedstyle');
     if (!invoke) return;
     Promise.resolve(invoke('shared_style_pick', pick))
       .catch(error => console.warn('style not shared with the other apps:', error));
@@ -241,7 +422,14 @@
     if (linked[kind]) publish({ [kind]: chosen[kind] });
   }
 
+  // "Every app, also those with a colour of their own" is a moment in time (`together`).
+  // It ends every own highlight chosen before it; one chosen later stands.
+  const togetherKey = `${prefix}:styleTogether`;
+  const together = () => Number(everywhere?.categories?.together) || 0;
+  const calledTogether = () => together() > (Number(stored(togetherKey)) || 0);
+
   function setLinked(kind, on) {
+    if (!on) keep(togetherKey, String(together()));
     linked[kind] = on;
     if (on && everywhere?.[kind]) apply(kind, everywhere[kind]);
     remember(kind);
@@ -260,24 +448,39 @@
   // The plugin calls this in every window when any app changes the shared style.
   function shared(next) {
     if (!next) return;
-    everywhere = { ...everywhere, ...next };
+    know(next);
+    const joins = !linked.highlight && calledTogether();
+    if (joins) linked.highlight = true;
     for (const kind of Object.keys(KINDS)) {
-      if (!linked[kind] || !everywhere[kind] || everywhere[kind] === chosen[kind]) continue;
-      apply(kind, everywhere[kind]);
-      remember(kind);
+      const id = linked[kind] && everywhere[kind] ? everywhere[kind] : chosen[kind];
+      if (id === chosen[kind] && resolve(kind, find(kind, id)).id === shown[kind]) continue;
+      apply(kind, id);
+      if (linked[kind]) remember(kind);
     }
+    if (joins) { remember('highlight'); announce('stylechange'); }
+    showLinks();
+    showCategories();
+    announce('sharedstyle');
+  }
+
+  // For a panel that sets all apps at once: { surface, highlight, categories }. Unlike
+  // pick(), it speaks for the others even when this app keeps a colour of its own.
+  function everyone(next) {
+    publish(next);
+    shared(next);
   }
 
   for (const [kind, { key, ownKey }] of Object.entries(KINDS)) {
     const before = stored(key);
-    const together = everywhere?.[kind];
+    const common = everywhere?.[kind];
     // First run with sharing: a style picked in this app before, unlike the shared one,
     // was picked on purpose. It stays, as this app's own.
     linked[kind] = stored(ownKey) === null
-      ? !(together && before && before !== 'original' && before !== together)
+      ? !(common && before && before !== 'original' && before !== common)
       : stored(ownKey) !== '1';
-    apply(kind, (linked[kind] && together) || before);
-    if (together) remember(kind);
+    if (kind === 'highlight' && !linked[kind] && calledTogether()) linked[kind] = true;
+    apply(kind, (linked[kind] && common) || before);
+    if (common) remember(kind);
   }
 
   // Every window of an app shares one localStorage, so a pick reaches an open pop-out here.
@@ -332,9 +535,25 @@
       }
     }
     button.append(view, element('span', 'style-name', entry.name));
+    if (entry === BY_CATEGORY) fillCategoryCard(button);
     // The menu stays open: a style is judged by looking at it, then at the next.
     button.addEventListener('click', () => pick(kind, entry.id));
     return button;
+  }
+
+  // Shows the colours the categories have now, and which one this app is in.
+  function fillCategoryCard(button) {
+    button.querySelector('.style-view').replaceChildren(...CATEGORIES.map(category => {
+      const dot = element('i', 'style-dot');
+      dot.style.background = find('highlight', colourOf(category.id)).swatch[0];
+      return dot;
+    }));
+    const { name } = CATEGORIES.find(c => c.id === categoryOf());
+    button.querySelector('.style-name').textContent = `${BY_CATEGORY.name} (this app: ${name})`;
+  }
+
+  function showCategories() {
+    document.querySelectorAll?.('.style-card[data-style="category"]').forEach(fillCategoryCard);
   }
 
   // "Same in all apps", and once that is off, a way to hand this app's pick to the rest.
@@ -374,8 +593,10 @@
     };
     grid('Style', 'surface', SURFACES);
     host.append(linkRow('surface'));
-    grid('Highlights · keep the old', 'highlight', HIGHLIGHTS.slice(0, 1));
+    grid('Highlights · by what the app is for', 'highlight', [BY_CATEGORY]);
     host.append(linkRow('highlight'));
+    grid('Highlights · clear colours', 'highlight', CLEAR);
+    grid('Highlights · keep the old', 'highlight', HIGHLIGHTS.slice(0, 1));
     const isSilver = entry => entry.id === 'silver';
     grid('Highlights · neutral', 'highlight', [...HIGHLIGHTS.filter(isSilver), ...NEUTRALS]);
     grid('Highlights · one colour family', 'highlight',
@@ -386,11 +607,11 @@
 
   // For canvas code: the token's value under the chosen style, or the original colour.
   const colour = (token, original) =>
-    find('surface', chosen.surface).tokens[token] || find('highlight', chosen.highlight).tokens[token] || original;
+    tokensOn.surface[token] || tokensOn.highlight[token] || original;
 
   window.appStyle = {
-    SURFACES, HIGHLIGHTS, NEUTRALS, EXTRAS, PAIRS, chosen, linked,
-    apply, pick, setLinked, useEverywhere, shared, colour, mount,
+    SURFACES, HIGHLIGHTS, CLEAR, NEUTRALS, EXTRAS, PAIRS, BY_CATEGORY, CATEGORIES, APPS, chosen, shown, linked,
+    apply, pick, setLinked, useEverywhere, shared, everyone, colour, categoryOf, colourOf, find, mount,
     // What all apps share right now, or null when nothing has told this page.
     everywhere: () => everywhere,
   };
