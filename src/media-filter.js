@@ -73,8 +73,9 @@ globalThis.mediaFilter = (() => {
     const rank = PEOPLE_RANK[image.people];
     if (rank !== undefined && rank > most) return true;
     // The face size speaks where the words do not settle it. Someone in the background, a poster or a small
-    // thumbnail is no person in focus however well its face was found; neither is a streamer's inset.
-    const settled = image.people === 'none' || image.people === 'background' || image.streamer;
+    // thumbnail is no person in focus however well its face was found. Beside a streamer, `face` and `people`
+    // speak of the others in the picture; the streamer's own face is left out of them already.
+    const settled = image.people === 'none' || image.people === 'background';
     return view.face > 0 && image.face >= view.face && !(settled && most > 0);
   }
 
