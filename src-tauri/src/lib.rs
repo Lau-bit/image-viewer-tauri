@@ -1,4 +1,6 @@
 mod shared_style;
+// Shared with the other viewers; not all of it is used here.
+#[allow(dead_code)]
 mod media_labels;
 mod sidecar_lock;
 mod view_log;
@@ -143,8 +145,10 @@ struct WindowBounds {
     height: u32,
 }
 
+// `default`: a file from before a field was added keeps everything else in it. Without that, one new field
+// makes the whole file unreadable, and the app starts on its defaults (2026-12-25).
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 struct Settings {
     #[serde(default)]
     editor_path: Option<String>,
@@ -180,6 +184,8 @@ struct Settings {
     // The ticked categories have been carried over to the new types.
     #[serde(default)]
     types_ticked: bool,
+    // The list of types as last seen, to tell a renamed one from a new one.
+    types_known: Vec<String>,
     #[serde(default)]
     multi_folders: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,6 +213,7 @@ impl Default for Settings {
             categorized_category_filter: None,
             startup_view: None,
             types_ticked: false,
+            types_known: Vec::new(),
             multi_folders: Vec::new(),
             window: None,
             first_window: None,
@@ -462,6 +469,8 @@ struct CategorizedRootView {
     images: Vec<CategorizedImageView>,
     // Every type there is, once images are sorted by type; empty while the older categories are listed.
     types: Vec<String>,
+    // Names a type had before (`media_labels::Labels::came_from`).
+    came_from: HashMap<String, Vec<String>>,
 }
 
 // Streamed to the requesting window while a scan runs, so a large library can
@@ -480,6 +489,8 @@ struct CategorizedScanProgress {
     images: Vec<CategorizedImageView>,
     categories: Vec<CategorizedCategoryView>,
     types: Vec<String>,
+    // Names a type had before (`media_labels::Labels::came_from`).
+    came_from: HashMap<String, Vec<String>>,
     done: bool,
 }
 
@@ -679,6 +690,14 @@ fn collect_categorized_candidates(
     Ok(())
 }
 
+/// What the older label file says; nothing in a library sorted by type, which does not need it.
+fn read_library(root: &Path, labels: &media_labels::Labels) -> Result<CategorizerSidecar, String> {
+    if labels.sorted() {
+        return Ok(CategorizerSidecar::default());
+    }
+    read_sidecar(&root.join(CATEGORIZER_SIDECAR_FILE_NAME))
+}
+
 fn scan_categorized_root_blocking(
     app: Option<AppHandle>,
     window_label: Option<String>,
@@ -686,9 +705,8 @@ fn scan_categorized_root_blocking(
     root: String,
 ) -> Result<CategorizedRootView, String> {
     let root_path = PathBuf::from(&root);
-    let sidecar_path = root_path.join(CATEGORIZER_SIDECAR_FILE_NAME);
-    let sidecar = read_sidecar(&sidecar_path)?;
     let labels = media_labels::load(&root_path)?;
+    let sidecar = read_library(&root_path, &labels)?;
     let category_names = labels.list(&sidecar.categories);
 
     let mut candidates = Vec::new();
@@ -731,6 +749,7 @@ fn scan_categorized_root_blocking(
                 images: batch,
                 categories: build_categorized_categories(&category_names, category_counts),
                 types: labels.types.clone(),
+                came_from: labels.came_from.clone(),
                 done,
             },
         );
@@ -743,6 +762,7 @@ fn scan_categorized_root_blocking(
             categories: Vec::new(),
             images,
             types: labels.types.clone(),
+            came_from: labels.came_from.clone(),
         });
     }
 
@@ -807,7 +827,7 @@ fn scan_categorized_root_blocking(
 
         for hashed in receiver {
             scanned += 1;
-            let label = hashed.category.map(|filed| labels.of(hashed.hash.as_deref(), Some(&filed)));
+            let label = labels.listed(hashed.hash.as_deref(), hashed.category.as_deref());
             if let Some(hash) = hashed.hash {
                 fresh_hashes.insert(
                     hashed.path.clone(),
@@ -858,6 +878,7 @@ fn scan_categorized_root_blocking(
         categories,
         images,
         types: labels.types.clone(),
+        came_from: labels.came_from.clone(),
     })
 }
 
@@ -873,7 +894,8 @@ async fn scan_categorized_root(
     let sidecar_path = PathBuf::from(&root).join(CATEGORIZER_SIDECAR_FILE_NAME);
     let sidecar_modified = fs::metadata(&sidecar_path)
         .and_then(|meta| meta.modified())
-        .ok();
+        .ok()
+        .filter(|_| !media_labels::in_use(Path::new(&root)));
     let labels_version = media_labels::version(Path::new(&root));
 
     if !force.unwrap_or(false) {
@@ -2946,13 +2968,19 @@ struct ViewSettings {
     startup_view: Option<serde_json::Value>,
     #[serde(default)]
     types_ticked: bool,
+    #[serde(default)]
+    types_known: Vec<String>,
 }
 
 #[tauri::command]
 async fn get_view_settings(app: AppHandle) -> ViewSettings {
     tauri::async_runtime::spawn_blocking(move || {
         let settings = load_settings_inner(&app);
-        ViewSettings { startup_view: settings.startup_view, types_ticked: settings.types_ticked }
+        ViewSettings {
+            startup_view: settings.startup_view,
+            types_ticked: settings.types_ticked,
+            types_known: settings.types_known,
+        }
     })
     .await
     .unwrap_or_default()
@@ -2964,6 +2992,7 @@ async fn set_view_settings(app: AppHandle, state: tauri::State<'_, AppState>, vi
         let mut settings = load_settings_inner(&app);
         settings.startup_view = view.startup_view;
         settings.types_ticked = view.types_ticked;
+        settings.types_known = view.types_known;
         save_settings_inner(&app, &settings)
     })
     .await
@@ -2995,7 +3024,7 @@ async fn get_known_labels(app: AppHandle, root: String, folders: Vec<String>) ->
             return Ok(Vec::new());
         }
         let labels = media_labels::load(Path::new(&root))?;
-        let sidecar = read_sidecar(&Path::new(&root).join(CATEGORIZER_SIDECAR_FILE_NAME))?;
+        let sidecar = read_library(Path::new(&root), &labels)?;
         Ok(files
             .into_iter()
             .map(|(path, hash)| {
@@ -3938,5 +3967,22 @@ mod tests {
 
         assert_eq!(stagger_window_state(&state, 2).scale, Some(1.25));
         assert_eq!(expand_borderless_edges(&state).scale, Some(1.25));
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn a_settings_file_that_lacks_any_one_field_keeps_the_others() {
+        let whole = serde_json::to_value(Settings::default()).unwrap();
+        for missing in whole.as_object().unwrap().keys() {
+            let mut older = whole.clone();
+            older.as_object_mut().unwrap().remove(missing);
+            older["typesTicked"] = if missing == "typesTicked" { continue } else { true.into() };
+            let read = serde_json::from_value::<Settings>(older).unwrap_or_else(|error| panic!("without {missing}: {error}"));
+            assert!(read.types_ticked, "without {missing}");
+        }
     }
 }

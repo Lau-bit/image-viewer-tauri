@@ -1964,7 +1964,7 @@ async function reloadMultiFolderFiles(onResult) {
 
 // The type of an image nobody has sorted. Also media_labels.rs.
 const NO_TYPE = 'Not sorted yet';
-let viewSettings = { startupView: null, typesTicked: false };
+let viewSettings = { startupView: null, typesTicked: false, typesKnown: [] };
 
 // Among the older categories, one that only named an NSFW level is not listed: its level decides.
 const isLevelOnly = image => !state.types.length && image.category === NO_TYPE;
@@ -2034,10 +2034,17 @@ function loadKnownLabels(folders) {
 }
 
 // The first time images are sorted by type, what was ticked among the older categories is carried over.
-function noteTypes(types) {
+// Afterwards the ticks follow the list when types are renamed, merged or split in the categorizer.
+function noteTypes(types, cameFrom) {
   state.types = Array.isArray(types) ? types : [];
-  if (!state.types.length || viewSettings.typesTicked) return;
-  if (categorizedCategoryFilterExplicit) {
+  const known = viewSettings.typesKnown;
+  if (!state.types.length || known.join('\n') === state.types.join('\n')) return;
+  viewSettings.typesKnown = state.types;
+  if (viewSettings.typesTicked) {
+    if (known.length && categorizedCategoryFilterExplicit) {
+      state.categorizedCategoryFilter = new Set(mediaFilter.followTypes(state.categorizedCategoryFilter, known, state.types, cameFrom));
+    }
+  } else if (categorizedCategoryFilterExplicit) {
     const now = mediaFilter.carryOver(state.categorizedCategoryFilter, state.types);
     state.categorizedCategoryFilter = new Set(now.names);
     if (now.text) {
@@ -2269,7 +2276,7 @@ async function enterCategorizedMode(root, { loadSequence: sequence = null, force
       state.categorizedImages = scan.images;
       state.categorizedCategories = scan.categories;
       state.categorizedScanned = true;
-      noteTypes(scan.types);
+      noteTypes(scan.types, scan.cameFrom);
 
       const availableNames = new Set(scan.categories.map(category => category.name));
       const persisted = [...state.categorizedCategoryFilter].filter(name => availableNames.has(name));
@@ -4135,7 +4142,7 @@ async function loadPersistedCategorizedState() {
     categorizedCategoryFilterExplicit = false;
   }
   const saved = await window.imageAPI.getViewSettings().catch(() => null);
-  viewSettings = { startupView: saved?.startupView ?? null, typesTicked: !!saved?.typesTicked };
+  viewSettings = { startupView: saved?.startupView ?? null, typesTicked: !!saved?.typesTicked, typesKnown: saved?.typesKnown || [] };
   state.view = mediaFilter.normalize(viewSettings.startupView);
   syncViewPanel();
 }

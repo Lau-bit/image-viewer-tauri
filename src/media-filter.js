@@ -114,5 +114,17 @@ globalThis.mediaFilter = (() => {
     };
   }
 
-  return { LEVELS, PRESETS, PEOPLE, DEFAULT_VIEW, normalize, change, carryOver, levelOf, byLevel, decide, presetOf };
+  // The ticked types after the list of types changed: a renamed type stays ticked, one split off another is
+  // ticked if that one was, and one that is new altogether is ticked. `known` is the list as last seen,
+  // `cameFrom` the names a type's images were listed under before.
+  function followTypes(ticked, known, types, cameFrom = {}) {
+    const [had, seen] = [new Set(ticked), new Set(known)];
+    return types.filter(name => {
+      if (seen.has(name)) return had.has(name);
+      const before = (cameFrom[name] || []).filter(other => seen.has(other));
+      return before.length ? before.some(other => had.has(other)) : true;
+    });
+  }
+
+  return { LEVELS, PRESETS, PEOPLE, DEFAULT_VIEW, normalize, change, carryOver, followTypes, levelOf, byLevel, decide, presetOf };
 })();
