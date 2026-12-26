@@ -33,6 +33,13 @@ globalThis.mediaFilter = (() => {
     ['active', 'Only in the background', 1],
     ['any', 'Nobody at all', 0],
   ];
+  // What a picture's own people level can be.
+  const PEOPLE_LEVELS = [
+    ['none', 'Nobody'],
+    ['background', 'In the background'],
+    ['active', 'Active, not in focus'],
+    ['in_focus', 'In focus'],
+  ];
   const PEOPLE_RANK = { none: 0, background: 1, active: 2, in_focus: 3 };
   const DEFAULT_VIEW = {
     levels: PRESETS[1][1],
@@ -72,6 +79,8 @@ globalThis.mediaFilter = (() => {
     const most = PEOPLE.find(entry => entry[0] === view.people)[2];
     const rank = PEOPLE_RANK[image.people];
     if (rank !== undefined && rank > most) return true;
+    // Set by the user, who has seen the picture: the face has no say any more.
+    if (rank !== undefined && image.peopleByHand) return false;
     // The face size speaks where the words do not settle it. Someone in the background, a poster or a small
     // thumbnail is no person in focus however well its face was found. Beside a streamer, `face` and `people`
     // speak of the others in the picture; the streamer's own face is left out of them already.
@@ -127,5 +136,5 @@ globalThis.mediaFilter = (() => {
     });
   }
 
-  return { LEVELS, PRESETS, PEOPLE, DEFAULT_VIEW, normalize, change, carryOver, followTypes, levelOf, byLevel, decide, presetOf };
+  return { LEVELS, PRESETS, PEOPLE, PEOPLE_LEVELS, DEFAULT_VIEW, normalize, change, carryOver, followTypes, levelOf, byLevel, decide, presetOf };
 })();

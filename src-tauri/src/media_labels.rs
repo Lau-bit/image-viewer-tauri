@@ -21,6 +21,8 @@ pub const DB_FILE_NAME: &str = ".image-categorizer-labels.db";
 const BY_USER: &str = "hand";
 /// Shown as the type of an image that has none yet.
 pub const NO_TYPE: &str = "Not sorted yet";
+/// How much people matter in a picture, from nobody to somebody it is about.
+const PEOPLE: [&str; 4] = ["none", "background", "active", "in_focus"];
 pub const LEVELS: [&str; 7] = ["guest safe", "safe", "suggestive", "nudity", "explicit", "unsure", "not checked"];
 
 /// What a viewer needs to know about one image besides its type.
@@ -33,6 +35,8 @@ pub struct Label {
     pub text: Option<String>,
     /// "none", "background", "active" or "in_focus"; none if nobody has looked.
     pub people: Option<String>,
+    /// The user said so, which goes before what the size of a face suggests.
+    pub people_by_hand: bool,
     /// Height of the biggest face, in percent of the picture's.
     pub face: f32,
     pub streamer: bool,
@@ -42,7 +46,7 @@ pub struct Label {
 
 impl Default for Label {
     fn default() -> Self {
-        Self { level: "not checked".to_string(), text: None, people: None, face: 0.0, streamer: false, mark: None }
+        Self { level: "not checked".to_string(), text: None, people: None, people_by_hand: false, face: 0.0, streamer: false, mark: None }
     }
 }
 
@@ -97,7 +101,7 @@ pub fn load(root: &Path) -> Result<Labels, String> {
     let mut labels = Labels::default();
     let mut statement = db
         .prepare(
-            "SELECT hash, field, value FROM labels
+            "SELECT hash, field, value, decided_by FROM labels
              WHERE field IN ('type', 'level', 'text', 'people', 'face', 'streamer', 'mark') AND value IS NOT NULL",
         )
         .map_err(failed)?;
@@ -114,7 +118,10 @@ pub fn load(root: &Path) -> Result<Labels, String> {
                 entry.label.level = if LEVELS.contains(&value.as_str()) { value } else { "not checked".to_string() };
             }
             "text" => entry.label.text = Some(value),
-            "people" => entry.label.people = Some(value),
+            "people" => {
+                entry.label.people = Some(value);
+                entry.label.people_by_hand = row.get::<_, Option<String>>(3).map_err(failed)?.as_deref() == Some(BY_USER);
+            }
             "face" => entry.label.face = value.parse().unwrap_or(0.0),
             "streamer" => entry.label.streamer = value == "yes",
             _ => entry.label.mark = Some(value),
@@ -224,11 +231,14 @@ pub struct Before {
 /// Sets a label by the user's own hand, or puts one back (`undo`). It is written down in the history like any
 /// other change, and the categorizer leaves it alone from then on.
 pub fn set(root: &Path, app: &str, hash: &str, field: &str, value: &str, undo: Option<&Before>) -> Result<Before, String> {
-    if !matches!(field, "level" | "type" | "mark") {
+    if !matches!(field, "level" | "type" | "mark" | "people") {
         return Err(format!("\"{field}\" cannot be set here."));
     }
     if field == "level" && !LEVELS.contains(&value) && undo.is_none() {
         return Err(format!("There is no NSFW level \"{value}\"."));
+    }
+    if field == "people" && !PEOPLE.contains(&value) && undo.is_none() {
+        return Err(format!("There is no people level \"{value}\"."));
     }
     if field == "mark" && !matches!(value, "low quality" | "previously pinned") && undo.is_none() {
         return Err(format!("There is no mark \"{value}\"."));
@@ -346,6 +356,25 @@ mod tests {
         assert_eq!((labels.types[0].as_str(), &labels.came_from["Games"]), ("Games", &vec!["Gaming".to_string()]));
         assert_eq!(paths(&root)["a"], "x/a.png");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn how_much_people_matter_can_be_set_by_hand() {
+        let root = library("people");
+        let people = |hash: &str| {
+            let label = load(&root).unwrap().of(Some(hash), None).1;
+            (label.people, label.people_by_hand)
+        };
+        let before = set(&root, "test", "b", "people", "background", None).unwrap();
+        assert_eq!(people("b"), (Some("background".to_string()), true));
+        set(&root, "test", "b", "people", "", Some(&before)).unwrap();
+        assert_eq!(people("b"), (Some("in_focus".to_string()), false));
+        // One nobody had looked at yet, and back to that.
+        let before = set(&root, "test", "a", "people", "none", None).unwrap();
+        set(&root, "test", "a", "people", "", Some(&before)).unwrap();
+        assert_eq!(people("a"), (None, false));
+        assert!(set(&root, "test", "b", "people", "many", None).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
