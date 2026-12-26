@@ -310,6 +310,7 @@
     windowcontrol: { name: 'Window Control', category: 'infra' },
     hermescontrol: { name: 'Hermes Control', category: 'infra' },
     'screenshot-tool': { name: 'Screenshot Tool', category: 'infra' },
+    processexplorer: { name: 'Process Explorer', category: 'infra' },
     'screen-recorder-multi': { name: 'Screen Recorder', category: 'infra' },
     weather: { name: 'Weather', category: 'ambient' },
     clock: { name: 'Clock', category: 'ambient' },
