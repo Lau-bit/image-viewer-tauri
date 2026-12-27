@@ -42,11 +42,14 @@ pub struct Label {
     pub streamer: bool,
     /// "low quality" or "previously pinned".
     pub mark: Option<String>,
+    /// "credentials", "banking" or "identity" when the text shows such a thing; "none" = cleared by hand. Changes
+    /// nothing for the user. A program that looks through images leaves these out unless it was asked for them.
+    pub private: Option<String>,
 }
 
 impl Default for Label {
     fn default() -> Self {
-        Self { level: "not checked".to_string(), text: None, people: None, people_by_hand: false, face: 0.0, streamer: false, mark: None }
+        Self { level: "not checked".to_string(), text: None, people: None, people_by_hand: false, face: 0.0, streamer: false, mark: None, private: None }
     }
 }
 
@@ -102,7 +105,7 @@ pub fn load(root: &Path) -> Result<Labels, String> {
     let mut statement = db
         .prepare(
             "SELECT hash, field, value, decided_by FROM labels
-             WHERE field IN ('type', 'level', 'text', 'people', 'face', 'streamer', 'mark') AND value IS NOT NULL",
+             WHERE field IN ('type', 'level', 'text', 'people', 'face', 'streamer', 'mark', 'private') AND value IS NOT NULL",
         )
         .map_err(failed)?;
     let mut rows = statement.query([]).map_err(failed)?;
@@ -124,6 +127,7 @@ pub fn load(root: &Path) -> Result<Labels, String> {
             }
             "face" => entry.label.face = value.parse().unwrap_or(0.0),
             "streamer" => entry.label.streamer = value == "yes",
+            "private" => entry.label.private = Some(value),
             _ => entry.label.mark = Some(value),
         }
     }
@@ -297,7 +301,7 @@ mod tests {
                  CREATE TABLE types (name TEXT PRIMARY KEY, covers TEXT, topic TEXT, place_in_list INTEGER) WITHOUT ROWID;
                  INSERT INTO types VALUES ('K-pop', '', '', 1), ('Gaming', '', '', 0);
                  INSERT INTO labels VALUES ('a', 'level', 'suggestive', 'rating', ''), ('a', 'type', 'K-pop', 'sort', ''), ('a', 'face', '31.5', 'detector', ''),
-                    ('b', 'level', 'safe', 'rating', ''), ('b', 'people', 'in_focus', 'sort', '');",
+                    ('b', 'level', 'safe', 'rating', ''), ('b', 'private', 'banking', 'model', ''), ('b', 'people', 'in_focus', 'sort', '');",
             )
             .unwrap();
         root
@@ -308,6 +312,7 @@ mod tests {
         let root = library("unknown");
         let labels = load(&root).unwrap();
         assert_eq!(labels.of(None, None).1.level, "not checked");
+        assert_eq!((labels.of(Some("a"), None).1.private, labels.of(Some("b"), None).1.private.as_deref()), (None, Some("banking")));
         assert_eq!(labels.of(Some("nobody"), Some("Low Text")).1.level, "not checked");
         assert_eq!(labels.of(Some("nobody"), Some("Explicit")).1.level, "explicit", "the older category still counts");
         let older = Labels::default();
