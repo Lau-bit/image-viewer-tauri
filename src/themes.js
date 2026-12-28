@@ -38,10 +38,11 @@
   // --------------------------------------------------------------- surfaces
   // Hermes Station's Pure Onyx and its lifted steps, value for value
   // (hermes-station/public/style.css). `mute` is this file's own: a step
-  // between dim and faint, for small labels.
+  // between dim and faint, for small labels. A level is a grey (`1d`) or, for a tinted
+  // surface, a full colour (`1a1d24`).
   const onyx = (id, name, note, v) => {
     const [sunken, bg, panel, panel2, raised, hover, lineSoft, line, lineHover,
-      thumb, thumbHover, text, soft, log, dim, mute, faint, idle] = v.split(' ').map(c => `#${c}${c}${c}`);
+      thumb, thumbHover, text, soft, log, dim, mute, faint, idle] = words(v).map(c => (c.length === 2 ? `#${c}${c}${c}` : `#${c}`));
     return {
       id, name, note,
       swatch: { bg, panel, raised, line, text, dim },
@@ -298,7 +299,7 @@
     { id: 'infra', name: 'Infrastructure', note: 'Stands ready until it is needed', colour: 'clear-blue' },
     { id: 'ambient', name: 'Ambient', note: 'Glanced at, open for hours', colour: 'clear-teal' },
     { id: 'work', name: 'Work', note: 'What is being worked in right now', colour: 'clear-orange' },
-    { id: 'media', name: 'Media', note: 'Pictures', colour: 'clear-purple' },
+    { id: 'media', name: 'Media', note: 'Pictures and video', colour: 'clear-purple' },
   ];
 
   // Every app that has the styles, by its data-prefix (the tkinter ones by the name they
@@ -323,6 +324,7 @@
     imageviewer: { name: 'Image Viewer', category: 'media' },
     superviewer: { name: 'Super Image Viewer', category: 'media' },
     grokimagine: { name: 'Grok Imagine', category: 'media' },
+    videoplayer: { name: 'Video Player', category: 'media' },
   };
 
   // Sets no tokens of its own: apply() looks up the colour this app's category has now.
