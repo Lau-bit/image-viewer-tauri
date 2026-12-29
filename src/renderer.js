@@ -2943,7 +2943,11 @@ function filePathFromFileUrl(src) {
     if (url.protocol !== 'file:') return null;
     let path = decodeURIComponent(url.pathname);
     if (/^\/[a-zA-Z]:\//.test(path)) path = path.slice(1);
-    return path.replace(/\//g, '\\');
+    path = path.replace(/\//g, '\\');
+    // Drive paths only. A copied web page can name `file:///%5Chost/share/x.png`, and
+    // even looking at `\\host\share` offers that host the user's Windows login.
+    // Dropped files and Explorer do not come through here, so real shares still open.
+    return /^[a-zA-Z]:\\/.test(path) ? path : null;
   } catch {
     return null;
   }
