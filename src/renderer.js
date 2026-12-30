@@ -101,6 +101,8 @@ let categorizedScanProgress = null;
 // Monotonic token per scan this window starts, echoed back on every progress
 // event so a superseded scan's late batches can be dropped.
 let categorizedScanSequence = 0;
+// The newest scan whose result is in use. An older one still running must not replace it.
+let categorizedScanApplied = 0;
 // Above this many files a scan is "large enough that the user should be told to
 // expect a wait" rather than left guessing at a spinner that looks stuck.
 const CATEGORIZED_LARGE_LIBRARY_THRESHOLD = 2000;
@@ -175,9 +177,11 @@ async function loadAppSettings() {
   applySettingsInputs();
 }
 
-async function saveAppSettings() {
+// Only what was changed here. Every window keeps its own copy of the settings, so one that
+// has been open for days must not write its old values over what another window has set.
+async function saveAppSettings(...changed) {
   try {
-    await window.imageAPI.saveSettings(appSettings);
+    await window.imageAPI.saveSettings(Object.fromEntries(changed.map(key => [key, appSettings[key]])));
   } catch {
     // ignore
   }
@@ -466,8 +470,6 @@ function debugDescriptor(event, data = {}, options = {}) {
       descriptor.message = 'Browser clipboard bytes saved';
       break;
     case 'paste:browser-file-fallback-native':
-    case 'paste:browser-item-fallback-native':
-    case 'paste:browser-html-fallback-native':
       descriptor.message = 'Browser paste path did not open an image, trying native paste';
       break;
     case 'paste:native-start':
@@ -541,11 +543,7 @@ function debugDescriptor(event, data = {}, options = {}) {
   return descriptor;
 }
 
-function renderDebugConsole() {
-  if (!debugConsole) return;
-
-  debugActivityToggle.checked = debugState.activityEnabled;
-
+function renderDebugSummary() {
   const snapshot = debugSnapshot();
   debugSummary.replaceChildren(...Object.entries(snapshot).flatMap(([key, value]) => {
     const keyEl = document.createElement('div');
@@ -557,6 +555,13 @@ function renderDebugConsole() {
     valueEl.textContent = String(value);
     return [keyEl, valueEl];
   }));
+}
+
+function renderDebugConsole() {
+  if (!debugConsole) return;
+
+  debugActivityToggle.checked = debugState.activityEnabled;
+  renderDebugSummary();
 
   if (!debugState.events.length) {
     const empty = document.createElement('div');
@@ -610,8 +615,11 @@ function renderDebugConsole() {
     }
     return row;
   });
+  // Follow the newest entry only while the end is in view, so older ones can be read.
+  const atEnd = debugLogEl.scrollTop + debugLogEl.clientHeight >= debugLogEl.scrollHeight - 8;
+  const scrollTop = debugLogEl.scrollTop;
   debugLogEl.replaceChildren(...rows);
-  debugLogEl.scrollTop = debugLogEl.scrollHeight;
+  debugLogEl.scrollTop = atEnd ? debugLogEl.scrollHeight : scrollTop;
 }
 
 function debugLog(event, data, options = {}) {
@@ -782,7 +790,7 @@ debugLog('app:ready', {
   debugActivity: debugState.activityEnabled,
 });
 setInterval(() => {
-  if (debugState.visible) renderDebugConsole();
+  if (debugState.visible) renderDebugSummary();
 }, 1000);
 window.addEventListener('error', event => {
   debugLog('window:error', {
@@ -882,7 +890,9 @@ function getContainedImageSize() {
     return null;
   }
 
-  const containScale = Math.min(rect.width / imageWidth, rect.height / imageHeight);
+  // What the image measures before any zoom. Natural size only ever shrinks it (styles.css).
+  const fitScale = Math.min(rect.width / imageWidth, rect.height / imageHeight);
+  const containScale = state.trueSizeMode ? Math.min(1, fitScale) : fitScale;
   return {
     width: imageWidth * containScale,
     height: imageHeight * containScale,
@@ -920,6 +930,9 @@ function applyAppFillTransform(animate = false) {
 function setUiHidden(hidden) {
   const changed = document.body.classList.contains('ui-hidden') !== hidden;
   document.body.classList.toggle('ui-hidden', hidden);
+  // With the ✕ gone, a click in the screen's corner must not reach Windows' own invisible
+  // close button (set_window_chrome_hidden in lib.rs).
+  if (changed) window.imageAPI.setWindowChromeHidden(hidden).catch(() => {});
   if (changed && state.appFillMode) {
     requestAnimationFrame(() => applyAppFillTransform(false));
   }
@@ -1149,6 +1162,8 @@ async function loadFile(filePath, { temporary = false, fromRandom = false, index
 
   // What the user opened is shown as it is; what browsing leads to goes by the view.
   if (how === 'open' || temporary) state.openedKey = fileKey(filePath);
+  // The right-click menu acts on the picture it was opened on, which is leaving the screen.
+  setContextMenuOpen(false);
   state.filePath = filePath;
   state.fileBacked = true;
   // Move the cursor with the path, synchronously, when the caller already knows
@@ -1223,6 +1238,8 @@ async function loadFile(filePath, { temporary = false, fromRandom = false, index
 
   // Reset transforms when loading a new image
   resetTransform(false);
+  // One the user asked for by name gets its full time on a running slideshow too.
+  if (how === 'open' || how === 'jump' || temporary) noteNavigatedForSlideshow(true);
   if (!temporary) {
     appSettings.lastFile = filePath;
     queueLastFilePersist(filePath);
@@ -1239,7 +1256,7 @@ let lastFilePersistTimer = null;
 let pendingLastFile = null;
 const LAST_FILE_PERSIST_DELAY = 1500;
 
-function flushLastFilePersist() {
+async function flushLastFilePersist() {
   if (lastFilePersistTimer) {
     clearTimeout(lastFilePersistTimer);
     lastFilePersistTimer = null;
@@ -1247,7 +1264,7 @@ function flushLastFilePersist() {
   if (pendingLastFile === null) return;
   const filePath = pendingLastFile;
   pendingLastFile = null;
-  window.imageAPI.setLastFile(filePath).catch(() => {});
+  await window.imageAPI.setLastFile(filePath).catch(() => {});
 }
 
 function queueLastFilePersist(filePath) {
@@ -1266,6 +1283,7 @@ image.addEventListener('load', () => {
     src: shortPath(image.currentSrc || image.src),
   });
   logDisplayedMedia(true);
+  notePictureOnScreen();
   if (state.appFillMode) {
     applyAppFillTransform(false);
   }
@@ -1275,6 +1293,7 @@ image.addEventListener('load', () => {
 image.addEventListener('error', () => {
   debugState.counters.imageErrors++;
   logDisplayedMedia(false);
+  notePictureOnScreen();
   debugLog('image:error', {
     filePath: state.filePath,
     src: shortPath(image.currentSrc || image.src),
@@ -1347,12 +1366,18 @@ function setRandomKnownFiles(files) {
   state.randomKnownFiles = new Set(uniqueFiles(files).map(fileKey));
 }
 
+// What a shuffle draws from. Every place that deals or adds cards goes through here. If the
+// rule leaves nothing to go to, everything is dealt rather than the arrows going dead.
+function shufflePool(files, currentKey = '') {
+  const allowed = files.filter(file => !leftOutOfShuffle(file));
+  return allowed.some(file => fileKey(file) !== currentKey) ? allowed : files;
+}
+
 function buildRandomOrder(files, currentFile = state.filePath) {
   const all = uniqueFiles(files);
-  const unique = all.filter(file => !leftOutOfShuffle(file) || fileKey(file) === fileKey(currentFile));
   const currentKey = fileKey(currentFile);
-  const hasCurrent = unique.some(file => fileKey(file) === currentKey);
-  const remaining = unique.filter(file => fileKey(file) !== currentKey);
+  const hasCurrent = all.some(file => fileKey(file) === currentKey);
+  const remaining = shufflePool(all, currentKey).filter(file => fileKey(file) !== currentKey);
   const shuffled = shuffleFiles(remaining);
 
   state.randomOrder = hasCurrent ? [currentFile, ...shuffled] : shuffled;
@@ -1473,7 +1498,7 @@ async function refreshRandomFolderFiles(force = false) {
   state.randomIndex = state.randomOrder.findIndex(file => fileKey(file) === fileKey(anchor));
   if (state.randomIndex < 0) state.randomIndex = 0;
 
-  for (const file of shuffleFiles(newFiles)) {
+  for (const file of shuffleFiles(newFiles.filter(file => !leftOutOfShuffle(file)))) {
     state.randomOrder.splice(randomInsertIndex(), 0, file);
   }
 
@@ -1492,7 +1517,7 @@ async function reshuffleRandomDeck() {
   // arrows shouldn't decide which image the fresh deck avoids opening on.
   const previousFile = state.randomOrder[state.randomIndex] ?? state.filePath;
   const files = state.folderFiles.length ? state.folderFiles : state.randomOrder;
-  const nextDeck = shuffleFiles(uniqueFiles(files));
+  const nextDeck = shuffleFiles(shufflePool(uniqueFiles(files), fileKey(previousFile)));
 
   if (nextDeck.length > 1 && fileKey(nextDeck[0]) === fileKey(previousFile)) {
     const swapIndex = 1 + Math.floor(Math.random() * (nextDeck.length - 1));
@@ -1524,15 +1549,22 @@ async function navigateRandomNext(how) {
   // can also outlive the file set it was dealt from — switching categorized root
   // or folder mode replaces state.folderFiles wholesale while the deck stands.
   // Skip anything that is no longer in the active set; running off the end deals
-  // a fresh deck, so a wholesale switch heals itself on the next advance.
-  const active = activeFileKeys();
-  let nextIndex = state.randomIndex + 1;
-  while (nextIndex < state.randomOrder.length && !active.has(fileKey(state.randomOrder[nextIndex]))) {
-    nextIndex++;
-  }
+  // a fresh deck, so a wholesale switch heals itself on the next advance. The picture
+  // already on screen is skipped too: loading it again only throws its zoom away.
+  const current = fileKey(state.filePath);
+  const nextUsable = index => {
+    const active = activeFileKeys();
+    while (index < state.randomOrder.length) {
+      const key = fileKey(state.randomOrder[index]);
+      if (active.has(key) && key !== current) break;
+      index++;
+    }
+    return index;
+  };
+  let nextIndex = nextUsable(state.randomIndex + 1);
   if (nextIndex >= state.randomOrder.length) {
     await reshuffleRandomDeck();
-    nextIndex = 0;
+    nextIndex = nextUsable(0);
   }
 
   const next = state.randomOrder[nextIndex];
@@ -1694,6 +1726,12 @@ function endFolderModeLoad(sequence) {
   if (folderLoading) folderLoading.hidden = true;
 }
 
+// Something the user did since goes before a load still on its way.
+function cancelFolderModeLoad() {
+  endFolderModeLoad(folderModeLoadSequence);
+  folderModeLoadSequence++;
+}
+
 function setFolderPanelOpen(open) {
   folderPanel.classList.toggle('open', open);
 }
@@ -1799,8 +1837,9 @@ function renderMultiFolderList() {
   }
 }
 
-function persistMultiFolders() {
-  window.imageAPI.setMultiFolders([...state.multiFolders]).catch(() => {});
+// Only the change, for the same reason as saveAppSettings: this window's list may be days old.
+function persistMultiFolders(change) {
+  window.imageAPI.changeMultiFolders(change).catch(() => {});
 }
 
 function recomputeMultiFolderFiles() {
@@ -1855,24 +1894,27 @@ async function addMultiFolder() {
   state.multiFolderFilter.add(key);
   persistMultiFolderFilter();
   renderMultiFolderList();
-  persistMultiFolders();
+  persistMultiFolders({ add: [folderPath] });
   await reloadMultiFolderFiles((firstPath) => {
     if (firstPath && !containsFile(state.folderFiles, state.filePath)) {
       loadFile(firstPath);
+    } else {
+      resyncRandomOrderAfterFilterChange();
     }
   });
 }
 
 async function openFileInMultiFolderMode(filePath, loadOptions = {}) {
   if (!filePath) return;
+  cancelFolderModeLoad();
   const folder = parentFolder(filePath);
   if (folder) {
     const key = fileKey(folder);
     if (!state.multiFolders.some(item => fileKey(item) === key)) {
       state.multiFolders.push(folder);
+      persistMultiFolders({ add: [folder] });
     }
     state.multiFolderFilter = new Set([key]);
-    persistMultiFolders();
     persistMultiFolderFilter();
     renderMultiFolderList();
     await enterMultiMode();
@@ -1891,7 +1933,7 @@ async function removeMultiFolder(folder) {
   state.multiFolderFilter.delete(key);
   persistMultiFolderFilter();
   renderMultiFolderList();
-  persistMultiFolders();
+  persistMultiFolders({ remove: [folder] });
   if (!state.multiFolders.length) {
     await reloadMultiFolderFiles();
     return;
@@ -2004,10 +2046,21 @@ function leftOutOfShuffle(path) {
   return !!label && mediaFilter.decide(label, state.view, { random: true }) === 'hide';
 }
 
+// The picture whose pixels are up. While the next one loads that is still the one before it.
+let onScreenKey = null;
+
 function syncVeil() {
   const label = state.filePath && !isOpened(state.filePath) ? labelFor(state.filePath) : null;
   const plainFolder = state.mode !== 'categorized' && mediaFilter.levelOf(label) === 'not checked';
-  document.body.classList.toggle('is-veiled', !!label && !plainFolder && mediaFilter.byLevel(label, state.view) !== 'show');
+  const veiled = !!label && !plainFolder && mediaFilter.byLevel(label, state.view) !== 'show';
+  // Never lift the blur early: it would uncover the previous picture until this one is up.
+  if (!veiled && onScreenKey !== null && onScreenKey !== fileKey(state.filePath)) return;
+  document.body.classList.toggle('is-veiled', veiled);
+}
+
+function notePictureOnScreen() {
+  onScreenKey = fileKey(displayedMedia?.path);
+  syncVeil();
 }
 
 // Asked for once the folder's pictures are listed; arrow keys wait for the answer, opening does not.
@@ -2171,7 +2224,9 @@ function persistCategorizedState() {
 }
 
 function recomputeCategorizedFolderFiles() {
-  const filtered = state.categorizedImages.filter(inLibraryView);
+  const filtered = state.categorizedScanned
+    ? state.categorizedImages.filter(inLibraryView)
+    : usableImagesFromPartialScan(state.categorizedImages);
   return applyAggregatedFolderFiles(filtered);
 }
 
@@ -2195,7 +2250,8 @@ function usableImagesFromPartialScan(images) {
 // scan. Now that the first image appears while the rest streams in, they can
 // switch to multi-folder mode mid-scan, so a late batch (or the completing scan
 // itself) must not drag them back to categorized and replace their deck.
-function categorizedScanStillOwnsUi(sequence) {
+function categorizedScanStillOwnsUi(sequence, scanNumber) {
+  if (scanNumber < categorizedScanApplied) return false;
   return sequence
     ? isCurrentFolderModeLoad(sequence, 'categorized')
     : state.mode === 'categorized';
@@ -2208,13 +2264,17 @@ function categorizedScanStillOwnsUi(sequence) {
 // hashed. With `eager`, the first streamed batch is enough to return a file to
 // display; the scan carries on in the background and finalises the real state
 // (full list, category counts, filter reconciliation) when it completes.
-async function enterCategorizedMode(root, { loadSequence: sequence = null, force = false, eager = false } = {}) {
+//
+// `newRoot`: the user picked another library, so its types all start ticked. That waits for
+// the scan to succeed: a folder that is no library must not cost the ticks of the one that is.
+async function enterCategorizedMode(root, { loadSequence: sequence = null, force = false, eager = false, newRoot = false } = {}) {
   categorizedScanInFlight++;
   // Surface the in-list spinner immediately for callers that scan without the
   // panel-level loading overlay (e.g. the startup auto-slideshow scan).
   renderCategoriesPanel();
 
-  const scanId = `scan-${++categorizedScanSequence}`;
+  const scanNumber = ++categorizedScanSequence;
+  const scanId = `scan-${scanNumber}`;
   const partialImages = [];
   let lastDeckPublishAt = 0;
   let settleEager = () => {};
@@ -2232,7 +2292,7 @@ async function enterCategorizedMode(root, { loadSequence: sequence = null, force
       if (payload?.scanId !== scanId || payload?.root !== root) return;
       noteCategorizedScanProgress(payload);
       if (!eager || !payload.images?.length) return;
-      if (!categorizedScanStillOwnsUi(sequence)) return;
+      if (!categorizedScanStillOwnsUi(sequence, scanNumber)) return;
       // Appended one by one rather than push(...batch): a warm-cache scan drains
       // thousands of images inside a single emit interval, and spreading a batch
       // that size passes every element as a separate argument — which blows the
@@ -2256,6 +2316,9 @@ async function enterCategorizedMode(root, { loadSequence: sequence = null, force
       // otherwise it falls back to listing the first image's raw on-disk folder,
       // which is neither the categorized set nor cheap.
       state.categorizedRoot = root;
+      // The labels come with it: without them nothing of this is blurred, and a changed view
+      // finds no images to show.
+      state.categorizedImages = partialImages.slice();
       setActiveFolderMode('categorized');
       settleEager(newestFile(applyAggregatedFolderFiles(usable)));
     })
@@ -2270,19 +2333,22 @@ async function enterCategorizedMode(root, { loadSequence: sequence = null, force
         if (!sequence || isCurrentFolderModeLoad(sequence, 'categorized')) showToast(errorText(error));
         return null;
       }
-      if (!categorizedScanStillOwnsUi(sequence)) return null;
+      if (!categorizedScanStillOwnsUi(sequence, scanNumber)) return null;
+      categorizedScanApplied = scanNumber;
 
+      if (newRoot) {
+        categorizedCategoryFilterExplicit = false;
+        state.categorizedCategoryFilter = new Set();
+      }
       state.categorizedRoot = scan.root;
       state.categorizedImages = scan.images;
       state.categorizedCategories = scan.categories;
       state.categorizedScanned = true;
       noteTypes(scan.types, scan.cameFrom);
 
-      const availableNames = new Set(scan.categories.map(category => category.name));
-      const persisted = [...state.categorizedCategoryFilter].filter(name => availableNames.has(name));
-      state.categorizedCategoryFilter = categorizedCategoryFilterExplicit
-        ? new Set(persisted)
-        : new Set(availableNames);
+      // Ticks stay as they are, also of a type that has no images at the moment: dropping
+      // those hid every image sorted into a new type later on.
+      if (!categorizedCategoryFilterExplicit) state.categorizedCategoryFilter = new Set(allCategoryNames());
 
       setActiveFolderMode('categorized');
       renderFolderButton();
@@ -2295,6 +2361,7 @@ async function enterCategorizedMode(root, { loadSequence: sequence = null, force
       // first batch alone. Now that every image is known, rebuild around whatever
       // is currently on screen so the rest of the library is actually reachable.
       if (eager) resyncRandomOrderAfterFilterChange();
+      syncVeil();
       return newestFile(filtered);
     } finally {
       unlisten?.();
@@ -2334,10 +2401,13 @@ async function toggleCategorizedCategory(name) {
   }
 }
 
+// Every type there is, and not only the listed ones: those are the ones with images.
+function allCategoryNames() {
+  return [...state.types, ...state.categorizedCategories.map(category => category.name)];
+}
+
 function setAllCategorizedCategories(checked) {
-  state.categorizedCategoryFilter = checked
-    ? new Set(state.categorizedCategories.map(category => category.name))
-    : new Set();
+  state.categorizedCategoryFilter = new Set(checked ? allCategoryNames() : []);
   renderCategoriesPanel();
   persistCategorizedState();
   const filtered = recomputeCategorizedFolderFiles();
@@ -2432,30 +2502,24 @@ async function categorizeImage(path, category) {
     showToast(`Moved to ${category}`);
     return;
   }
-  if (fileKey(path) === fileKey(state.filePath)) {
-    // Leave along whichever order put this image on screen. If it is the deck's
-    // current entry the slideshow surfaced it, so continue down the deck; taking
-    // the modified-time neighbour there lands on the file written a fraction of
-    // a second earlier, and in a burst-captured library that is the same picture
-    // again — the move looks like it did nothing. If the user arrowed here
-    // instead, the neighbour in the filtered list is genuinely the next image.
-    const wasDeckEntry = fileKey(state.randomOrder[state.randomIndex] || '') === fileKey(path);
-    dropFromRandomOrder(path);
-    const nextRandom = wasDeckEntry ? state.randomOrder[state.randomIndex + 1] : null;
-    if (nextRandom) {
-      state.randomIndex++;
-      loadFile(nextRandom, { fromRandom: true });
-    } else if (wasIndex < 0) {
-      loadFile(newestFile(filtered));
-    } else {
-      loadFile(filtered[Math.min(wasIndex, filtered.length - 1)]);
-    }
-  } else {
-    // The moved image left the active filter but isn't the one on screen, so no
-    // navigation happens — prune it from the deck so the slideshow can't surface it.
-    dropFromRandomOrder(path);
-  }
+  await leaveFiledPicture(path, wasIndex, filtered);
   showToast(`Moved to ${category} — hidden`);
+}
+
+// `path` was just filed out of view, `filtered` is what is left and `wasIndex` its old place.
+async function leaveFiledPicture(path, wasIndex, filtered) {
+  // Leave along whichever order put this image on screen. If it is the deck's
+  // current entry the slideshow surfaced it, so continue down the deck; taking
+  // the modified-time neighbour there lands on the file written a fraction of
+  // a second earlier, and in a burst-captured library that is the same picture
+  // again — the move looks like it did nothing. If the user arrowed here
+  // instead, the neighbour in the filtered list is genuinely the next image.
+  const wasDeckEntry = fileKey(state.randomOrder[state.randomIndex] || '') === fileKey(path);
+  // Also when it isn't the one on screen: the slideshow must not surface it.
+  dropFromRandomOrder(path);
+  if (fileKey(path) !== fileKey(state.filePath)) return;
+  if (wasDeckEntry && await navigateRandomNext('auto')) return;
+  loadFile(wasIndex < 0 ? newestFile(filtered) : filtered[Math.min(wasIndex, filtered.length - 1)]);
 }
 
 function appendLabelChoices(heading, choices, current, field, path) {
@@ -2488,13 +2552,18 @@ async function setLabelByHand(path, field, value, label) {
     showToast(errorText(error));
     return;
   }
+  const wasIndex = indexOfFile(state.folderFiles, path);
   const image = categorizedImageEntry(path);
   if (image && field === 'type') applyLocalCategoryChange(path, value);
   else if (image) image[field] = value;
   // Set on the picture itself, it is no longer simply one the user opened.
   if (state.openedKey === fileKey(path)) state.openedKey = null;
-  applyView();
-  showToast(`Set to ${label}`);
+  // Not applyView: that deals a new shuffle, or jumps to the newest image of the library.
+  const files = recomputeCategorizedFolderFiles();
+  const stays = containsFile(files, path);
+  if (!stays && files.length) await leaveFiledPicture(path, wasIndex, files);
+  syncVeil();
+  showToast(stays ? `Set to ${label}` : `Set to ${label} — hidden`);
 }
 
 // Rebuild the "Move to category" portion of the right-click menu for `path`.
@@ -2502,7 +2571,7 @@ async function setLabelByHand(path, field, value, label) {
 // marks the image's current one.
 function buildCategorizeMenu(path) {
   ctxCategorizeSection.innerHTML = '';
-  if (state.mode !== 'categorized' || !state.categorizedRoot) return;
+  if (state.mode !== 'categorized' || !state.categorizedRoot || currentTempPastedFile) return;
 
   const separator = document.createElement('div');
   separator.className = 'context-menu-separator';
@@ -2576,9 +2645,6 @@ async function rescanCategorizedRoot() {
 async function chooseAndEnterCategorizedRoot() {
   const folderPath = await window.imageAPI.chooseCategorizedFolder();
   if (!folderPath) return;
-  categorizedCategoryFilterExplicit = false;
-  state.categorizedCategoryFilter = new Set();
-  state.categorizedScanned = false;
   const sequence = beginFolderModeLoad('categorized', 'Loading categories…');
   await nextAnimationFrame();
   if (!isCurrentFolderModeLoad(sequence, 'categorized')) {
@@ -2586,7 +2652,7 @@ async function chooseAndEnterCategorizedRoot() {
     return;
   }
   try {
-    const firstPath = await enterCategorizedMode(folderPath, { loadSequence: sequence });
+    const firstPath = await enterCategorizedMode(folderPath, { loadSequence: sequence, newRoot: true });
     if (!isCurrentFolderModeLoad(sequence, 'categorized')) return;
     if (firstPath) loadFile(firstPath);
   } finally {
@@ -2632,7 +2698,10 @@ async function selectFolderTab(mode) {
     mode === 'multi' ? 'Loading folders…' : 'Loading categories…'
   );
   await nextAnimationFrame();
-  if (!isCurrentFolderModeLoad(sequence, mode)) return;
+  if (!isCurrentFolderModeLoad(sequence, mode)) {
+    endFolderModeLoad(sequence);
+    return;
+  }
   try {
     if (mode === 'multi') {
       await activateMultiTab({ loadSequence: sequence });
@@ -2655,7 +2724,9 @@ btnFolder.addEventListener('click', (e) => {
   e.stopPropagation();
   const willOpen = !folderPanel.classList.contains('open');
   if (willOpen) {
-    viewedFolderTab = state.mode;
+    // Back to the tab that is loading, if one is. Showing the other one would make the load
+    // look superseded, and a library scan of many seconds was thrown away for it.
+    viewedFolderTab = folderPanel.dataset.loadingMode || state.mode;
     renderFolderPanelSections();
   }
   toggleFolderPanelOpen();
@@ -2707,6 +2778,7 @@ async function openFileDialog() {
 imageContainer.addEventListener('wheel', (e) => {
   if (!state.filePath) return;
   e.preventDefault();
+  if (!e.deltaY) return; // sideways only
 
   const rect = imageContainer.getBoundingClientRect();
   const cursorX = e.clientX - rect.left - rect.width / 2;
@@ -2824,11 +2896,8 @@ async function copyToClipboard() {
     showToast('Cannot copy this image format');
     return;
   }
-  // copy_to_clipboard now returns Result<bool, String> (it used to collapse
-  // every failure — including a backend panic — into a plain `false`, which
-  // this rejects instead of swallowing).
   try {
-    const ok = await window.imageAPI.copyToClipboard(state.filePath);
+    const ok = await window.imageAPI.copyImage(state.filePath);
     debugLog('copy:result', { ok });
     showToast(ok ? 'Copied to clipboard' : 'Cannot copy this image format');
   } catch (error) {
@@ -3006,61 +3075,33 @@ async function handleBrowserPaste(e) {
     itemTypes: Array.from(clipboardData.items || []).map(item => `${item.kind}:${item.type}`),
     types: Array.from(clipboardData.types || []),
   });
-  await logClipboardDebug('browser-paste-event');
 
-  const files = Array.from(clipboardData.files || []);
-  const imageFile = files.find(file => file.type?.toLowerCase().startsWith('image/') || IMAGE_EXTS.test(file.name || ''));
-  if (imageFile) {
-    e.preventDefault();
-    debugLog('paste:browser-file-candidate', { name: imageFile.name, type: imageFile.type, size: imageFile.size });
-    try {
-      if (await savePastedBrowserFile(imageFile)) {
-        return;
-      }
-      debugLog('paste:browser-file-fallback-native', {});
-      pasteFromClipboard();
-    } catch (error) {
-      debugLog('paste:browser-file-error', { error: error?.message || String(error) });
-      pasteFromClipboard();
-      return;
-    }
-  }
-
-  const itemImage = Array.from(clipboardData.items || [])
-    .find(item => item.kind === 'file' && item.type?.toLowerCase().startsWith('image/'));
-  if (itemImage) {
-    e.preventDefault();
-    debugLog('paste:browser-item-candidate', { type: itemImage.type });
-    try {
-      const file = itemImage.getAsFile();
-      if (file && await savePastedBrowserFile(file)) {
-        return;
-      }
-      debugLog('paste:browser-item-fallback-native', { gotFile: !!file });
-      pasteFromClipboard();
-    } catch (error) {
-      debugLog('paste:browser-item-error', { error: error?.message || String(error) });
-      pasteFromClipboard();
-      return;
-    }
-  }
-
+  // All of it now: the event's clipboard is empty after the first await.
+  const imageFile = Array.from(clipboardData.files || [])
+    .find(file => file.type?.toLowerCase().startsWith('image/') || IMAGE_EXTS.test(file.name || ''))
+    || Array.from(clipboardData.items || [])
+      .find(item => item.kind === 'file' && item.type?.toLowerCase().startsWith('image/'))?.getAsFile();
   const html = clipboardData.getData('text/html');
-  if (pastedHtmlImageSrc(html)) {
-    e.preventDefault();
-    debugLog('paste:browser-html-candidate', { length: html.length });
-    try {
-      if (await tryPasteHtmlImage(html)) {
-        return;
-      }
-      debugLog('paste:browser-html-fallback-native', {});
-      pasteFromClipboard();
-    } catch (error) {
-      debugLog('paste:browser-html-error', { error: error?.message || String(error) });
-      pasteFromClipboard();
-      return;
+  const hasHtmlImage = !!pastedHtmlImageSrc(html);
+  if (!imageFile && !hasHtmlImage) return; // Ctrl+V's own timer asks Windows for the rest
+
+  e.preventDefault();
+  lastPasteAttemptAt = performance.now(); // and does not paste this a second time
+  await logClipboardDebug('browser-paste-event');
+  try {
+    if (imageFile) {
+      debugLog('paste:browser-file-candidate', { name: imageFile.name, type: imageFile.type, size: imageFile.size });
+      // A file copied in Explorer is opened where it lies, with its folder around it. The page
+      // only gets its bytes.
+      if (await openPastedFile(await window.imageAPI.getClipboardImageFile())) return;
+      if (await savePastedBrowserFile(imageFile)) return;
     }
+    if (hasHtmlImage && await tryPasteHtmlImage(html)) return;
+    debugLog('paste:browser-file-fallback-native', {});
+  } catch (error) {
+    debugLog('paste:browser-file-error', { error: error?.message || String(error) });
   }
+  pasteFromClipboard();
 }
 
 function showToast(message) {
@@ -3511,6 +3552,12 @@ function setContextMenuOpen(open) {
   else resumeSlideshowFromMenu();
 }
 
+// Most buttons stop their click from travelling, so the click handler above never hears of
+// it: the menu stayed open, and the slideshow with it stayed held.
+document.addEventListener('pointerdown', (e) => {
+  if (!contextMenu.contains(e.target)) setContextMenuOpen(false);
+}, true);
+
 imageContainer.addEventListener('mousedown', (e) => {
   if (e.button === 2) {
     rightClickStartX = e.clientX;
@@ -3576,7 +3623,7 @@ async function openInEditor() {
   // longer block the UI thread, so navigation (a keypress, slideshow
   // auto-advance) during these awaits could otherwise copy one image to the
   // clipboard while opening a different one in the editor.
-  await window.imageAPI.copyToClipboard(filePath).catch(() => {});
+  await window.imageAPI.copyImage(filePath).catch(() => {});
   const ok = await window.imageAPI.openInEditor(filePath);
   if (!ok) showToast('Failed to open editor');
 }
@@ -3696,24 +3743,24 @@ settingResetSecondaryWindow.addEventListener('click', (e) => {
 
 settingSquareAppCorners.addEventListener('change', async () => {
   appSettings.squareAppCorners = settingSquareAppCorners.checked;
-  await saveAppSettings();
+  await saveAppSettings('squareAppCorners');
   await window.imageAPI.setWindowSquareCorners(appSettings.squareAppCorners).catch(() => {});
 });
 
 settingExpandBorderlessEdges.addEventListener('change', async () => {
   appSettings.expandBorderlessEdges = settingExpandBorderlessEdges.checked;
-  await saveAppSettings();
+  await saveAppSettings('expandBorderlessEdges');
   await window.imageAPI.adjustWindowBorderlessEdges(appSettings.expandBorderlessEdges).catch(() => {});
 });
 
 settingShowEditorButton.addEventListener('change', async () => {
   appSettings.showEditorButton = settingShowEditorButton.checked;
-  await saveAppSettings();
+  await saveAppSettings('showEditorButton');
 });
 
 settingSpecialFirstWindow.addEventListener('change', async () => {
   appSettings.specialFirstWindow = settingSpecialFirstWindow.checked;
-  await saveAppSettings();
+  await saveAppSettings('specialFirstWindow');
   showToast(appSettings.specialFirstWindow
     ? 'Special 1st window on — position and startup slideshow from the next launch'
     : 'Special 1st window off — every window works like a 2nd+ window');
@@ -3724,24 +3771,24 @@ settingAutoOpenSlideshow.addEventListener('change', async () => {
   if (!appSettings.autoOpenSlideshow) {
     appSettings.autoSlideshowFillZoom = false;
   }
-  await saveAppSettings();
+  await saveAppSettings('autoOpenSlideshow', 'autoSlideshowFillZoom');
 });
 
 settingAutoSlideshowFillZoom.addEventListener('change', async () => {
   appSettings.autoSlideshowFillZoom = settingAutoSlideshowFillZoom.checked;
-  await saveAppSettings();
+  await saveAppSettings('autoSlideshowFillZoom');
 });
 
 settingEdgeArrowsVisible.addEventListener('change', async () => {
   appSettings.edgeArrowsVisible = settingEdgeArrowsVisible.checked;
   applyEdgeNavSettings();
-  await saveAppSettings();
+  await saveAppSettings('edgeArrowsVisible');
 });
 
 settingEdgeArrowsInvisible.addEventListener('change', async () => {
   appSettings.edgeArrowsInvisible = settingEdgeArrowsInvisible.checked;
   applyEdgeNavSettings();
-  await saveAppSettings();
+  await saveAppSettings('edgeArrowsInvisible');
 });
 
 settingsPanel.addEventListener('click', (e) => e.stopPropagation());
@@ -3867,6 +3914,8 @@ btnMinimizeAll.addEventListener('click', async () => {
   window.imageAPI.minimizeAll();
 });
 btnClose.addEventListener('click', async () => {
+  // The window never waits long for it.
+  await Promise.race([flushLastFilePersist(), new Promise(resolve => setTimeout(resolve, 300))]);
   window.imageAPI.close();
 });
 btnReset.addEventListener('click', () => resetTransform(true));
@@ -3910,12 +3959,18 @@ window.addEventListener('resize', () => {
 // the clipboard image instead of typing. The keydown handler already scopes its
 // shortcuts this way; this listener did not.
 document.addEventListener('paste', event => {
-  const focused = document.activeElement;
-  if (focused && (focused.tagName === 'INPUT' || focused.tagName === 'TEXTAREA' || focused.isContentEditable)) {
-    return;
-  }
+  if (isTyping()) return;
   handleBrowserPaste(event);
 });
+
+// A checkbox or slider keeps the focus after a click, but nobody types into it: counting
+// those as well left the arrow keys dead after ticking a folder or a setting.
+function isTyping() {
+  const focused = document.activeElement;
+  if (!focused) return false;
+  if (focused.tagName === 'INPUT') return !['checkbox', 'radio', 'range'].includes(focused.type);
+  return focused.tagName === 'TEXTAREA' || focused.isContentEditable;
+}
 
 // ==============================
 // Keyboard Shortcuts
@@ -3939,8 +3994,7 @@ document.addEventListener('keydown', async (e) => {
     return;
   }
 
-  const focused = document.activeElement;
-  if (focused && focused.tagName === 'INPUT' && focused.type !== 'range') return;
+  if (isTyping()) return;
 
   switch (true) {
     case e.key === 'ArrowLeft' && !e.ctrlKey: {
@@ -3956,17 +4010,19 @@ document.addEventListener('keydown', async (e) => {
     }
 
     case (e.key === 'b' || e.key === 'B') && !e.ctrlKey && !e.altKey: {
+      e.preventDefault(); // a focused list in the View panel would jump to "Blur"
       document.body.classList.add('reveal-held');
       break;
     }
 
-    case e.key === 'c' && e.ctrlKey && !e.shiftKey: {
+    // Both cases of the letter: Caps Lock turns it into a capital.
+    case (e.key === 'c' || e.key === 'C') && e.ctrlKey && !e.shiftKey: {
       e.preventDefault();
       copyToClipboard();
       break;
     }
 
-    case e.key === 'v' && e.ctrlKey && !e.shiftKey: {
+    case (e.key === 'v' || e.key === 'V') && e.ctrlKey && !e.shiftKey: {
       const pasteAction = startDebugAction('paste', 'Paste');
       const startedAt = performance.now();
       lastPasteInputAt = startedAt;
@@ -3979,7 +4035,7 @@ document.addEventListener('keydown', async (e) => {
       break;
     }
 
-    case e.key === 'o' && e.ctrlKey: {
+    case (e.key === 'o' || e.key === 'O') && e.ctrlKey: {
       e.preventDefault();
       openFileDialog();
       break;
@@ -4011,6 +4067,10 @@ document.addEventListener('keydown', async (e) => {
 
     case e.key === 'Escape': {
       e.preventDefault();
+      if (contextMenu.classList.contains('open')) {
+        setContextMenuOpen(false);
+        break;
+      }
       if (exitHiddenAndFillModes()) {
         break;
       }
@@ -4098,11 +4158,9 @@ window.imageAPI.onOpenFile((filePath) => {
   openFileInMultiFolderMode(filePath, { addToHistory: true }).catch(error => showToast(errorText(error)));
 });
 
+// It gets a window of its own, so a slideshow running here has no reason to stop.
 window.imageAPI.onExternalOpenRequested(() => {
   externalOpenRequestedDuringStartup = true;
-  if (windowLabel === 'main' && state.slideshow) {
-    stopSlideshow();
-  }
 });
 
 window.imageAPI.onFullscreenChanged(setFullscreenUi);
@@ -4212,7 +4270,9 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
     renderFolderPanelSections();
     renderCategorizedRootRow();
 
-    const initialFile = await window.imageAPI.getInitialFile().catch(() => null);
+    // `temporary`: a copy of a pasted picture, from "Open in new window".
+    const { filePath: initialFile = null, temporary: initialIsPasted = false } =
+      await window.imageAPI.getInitialFile().catch(() => null) || {};
     const shouldAutoOpenSlideshow = isFirstWindow && appSettings.autoOpenSlideshow && !externalOpenRequestedDuringStartup;
     // Arm before anything can go wrong, not after everything went right. The
     // call further down only runs when startup actually produced a file, so a
@@ -4273,7 +4333,9 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
       // Fresh budget for the file/URL fetch + decode; finishStartupLoadingAfterImageReady
       // takes over (and cancels this) once the image is actually on its way.
       armStartupWatchdog(STARTUP_WATCHDOG_LOAD_MS);
-      if (initialFile) {
+      if (initialIsPasted) {
+        await loadFile(startupFile, { temporary: true });
+      } else if (initialFile) {
         await openFileInMultiFolderMode(startupFile);
       } else {
         await loadFile(startupFile);

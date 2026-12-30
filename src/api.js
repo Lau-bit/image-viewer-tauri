@@ -33,14 +33,14 @@ const IMAGE_FILTERS = [
 // owns these URLs; revokeFileUrl below must not revoke a cached one, and
 // eviction is the only place we revoke.
 const TIFF_URL_CACHE_LIMIT = 12;
-const tiffUrlCache = new Map(); // filePath -> objectURL (insertion order = LRU)
+const tiffUrlCache = new Map(); // file URL -> objectURL (insertion order = LRU)
 
-function rememberTiffUrl(filePath, url) {
-  tiffUrlCache.set(filePath, url);
+function rememberTiffUrl(fileUrl, url) {
+  tiffUrlCache.set(fileUrl, url);
   while (tiffUrlCache.size > TIFF_URL_CACHE_LIMIT) {
-    const oldestPath = tiffUrlCache.keys().next().value;
-    const oldestUrl = tiffUrlCache.get(oldestPath);
-    tiffUrlCache.delete(oldestPath);
+    const oldest = tiffUrlCache.keys().next().value;
+    const oldestUrl = tiffUrlCache.get(oldest);
+    tiffUrlCache.delete(oldest);
     if (oldestUrl?.startsWith('blob:')) URL.revokeObjectURL(oldestUrl);
   }
 }
@@ -48,13 +48,13 @@ function rememberTiffUrl(filePath, url) {
 // A file whose decode recently failed or timed out (see rememberTiffFailure
 // below) is remembered so a slideshow/randomize loop revisiting one
 // pathological TIFF doesn't pay a full TIFF_WORKER_TIMEOUT_MS wait on every
-// single pass — it falls straight back to convertFileSrc instead.
+// single pass — it falls straight back to the file itself instead.
 const TIFF_FAILURE_CACHE_LIMIT = 20;
-const tiffFailureCache = new Set(); // filePath, insertion order = LRU
+const tiffFailureCache = new Set(); // file URL, insertion order = LRU
 
-function rememberTiffFailure(filePath) {
-  tiffFailureCache.delete(filePath);
-  tiffFailureCache.add(filePath);
+function rememberTiffFailure(fileUrl) {
+  tiffFailureCache.delete(fileUrl);
+  tiffFailureCache.add(fileUrl);
   while (tiffFailureCache.size > TIFF_FAILURE_CACHE_LIMIT) {
     tiffFailureCache.delete(tiffFailureCache.values().next().value);
   }
@@ -167,14 +167,36 @@ function decodeTiffInWorker(buffer) {
   });
 }
 
-// In-flight requests keyed by filePath, so two concurrent callers for the
+// In-flight requests keyed by file URL, so two concurrent callers for the
 // same file (rapid double-navigation, or a slideshow looping back to a file
 // still mid-decode) share one decode instead of each running the full
 // pipeline and racing to overwrite tiffUrlCache — the loser's blob URL would
 // otherwise never be revoked by anything and leak for the life of the app.
 const tiffInFlight = new Map();
 
-async function decodeTiffToObjectUrl(filePath) {
+function canvasToPngBlob(canvas) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(blob => {
+      if (blob) resolve(blob);
+      else reject(new Error('Failed to encode the image as PNG.'));
+    }, 'image/png');
+  });
+}
+
+// The image as this webview shows it. `crossOrigin`, or the canvas may not be read back.
+async function renderToPngBytes(filePath) {
+  const picture = new Image();
+  picture.crossOrigin = 'anonymous';
+  picture.src = await window.imageAPI.getFileUrl(filePath);
+  await picture.decode();
+  const canvas = document.createElement('canvas');
+  canvas.width = picture.naturalWidth || 1024; // an SVG need not have a size of its own
+  canvas.height = picture.naturalHeight || 1024;
+  canvas.getContext('2d').drawImage(picture, 0, 0, canvas.width, canvas.height);
+  return new Uint8Array(await (await canvasToPngBlob(canvas)).arrayBuffer());
+}
+
+async function decodeTiffToObjectUrl(filePath, fileUrl) {
   const base64 = await invoke('read_file_bytes', { filePath });
   const buffer = base64ToUint8Array(base64).buffer;
 
@@ -182,8 +204,8 @@ async function decodeTiffToObjectUrl(filePath) {
   try {
     decoded = await decodeTiffInWorker(buffer);
   } catch {
-    rememberTiffFailure(filePath);
-    return convertFileSrc(filePath);
+    rememberTiffFailure(fileUrl);
+    return fileUrl;
   }
 
   const canvas = document.createElement('canvas');
@@ -196,39 +218,34 @@ async function decodeTiffToObjectUrl(filePath) {
     0
   );
 
-  const blob = await new Promise((resolve, reject) => {
-    canvas.toBlob(blob => {
-      if (blob) resolve(blob);
-      else reject(new Error('Failed to encode TIFF preview.'));
-    }, 'image/png');
-  });
-  const url = URL.createObjectURL(blob);
-  rememberTiffUrl(filePath, url);
+  const url = URL.createObjectURL(await canvasToPngBlob(canvas));
+  rememberTiffUrl(fileUrl, url);
   return url;
 }
 
-async function tiffToObjectUrl(filePath) {
-  if (!window.UTIF) return convertFileSrc(filePath);
+// `fileUrl` names the file as it is now (see getFileUrl), so an edited one is decoded again.
+async function tiffToObjectUrl(filePath, fileUrl) {
+  if (!window.UTIF) return fileUrl;
 
-  const cached = tiffUrlCache.get(filePath);
+  const cached = tiffUrlCache.get(fileUrl);
   if (cached) {
     // Refresh recency so hot images survive eviction.
-    tiffUrlCache.delete(filePath);
-    tiffUrlCache.set(filePath, cached);
+    tiffUrlCache.delete(fileUrl);
+    tiffUrlCache.set(fileUrl, cached);
     return cached;
   }
 
-  if (tiffFailureCache.has(filePath)) {
-    return convertFileSrc(filePath);
+  if (tiffFailureCache.has(fileUrl)) {
+    return fileUrl;
   }
 
-  const existing = tiffInFlight.get(filePath);
+  const existing = tiffInFlight.get(fileUrl);
   if (existing) return existing;
 
-  const promise = decodeTiffToObjectUrl(filePath).finally(() => {
-    tiffInFlight.delete(filePath);
+  const promise = decodeTiffToObjectUrl(filePath, fileUrl).finally(() => {
+    tiffInFlight.delete(fileUrl);
   });
-  tiffInFlight.set(filePath, promise);
+  tiffInFlight.set(fileUrl, promise);
   return promise;
 }
 
@@ -266,7 +283,7 @@ window.imageAPI = {
   setImageCategory: (root, path, category) => invoke('set_image_category', { root, path, category }),
 
   getMultiFolders: () => invoke('get_multi_folders'),
-  setMultiFolders: folders => invoke('set_multi_folders', { folders }),
+  changeMultiFolders: ({ add = [], remove = [] }) => invoke('change_multi_folders', { add, remove }),
   chooseMultiFolder: async () => {
     const selected = await dialog.open({
       title: 'Add Folder',
@@ -284,16 +301,20 @@ window.imageAPI = {
   // (drag-drop, file association, slideshow, paste) can reach the <img> without
   // it. The Rust side accepts image files only, so this cannot be talked into
   // opening up anything else -- see allow_image_asset.
+  //
+  // The file's time is part of the URL, or a picture edited since is shown from the webview's
+  // memory the way it was.
   getFileUrl: async filePath => {
-    await invoke('allow_image_asset', { path: filePath }).catch(() => {});
+    const modified = await invoke('allow_image_asset', { path: filePath }).catch(() => null);
+    const fileUrl = `${convertFileSrc(filePath)}?v=${modified ?? 0}`;
     if (/\.(tif|tiff)$/i.test(filePath)) {
       try {
-        return await tiffToObjectUrl(filePath);
+        return await tiffToObjectUrl(filePath, fileUrl);
       } catch {
-        return convertFileSrc(filePath);
+        return fileUrl;
       }
     }
-    return convertFileSrc(filePath);
+    return fileUrl;
   },
   revokeFileUrl: url => {
     if (!url?.startsWith('blob:')) return;
@@ -304,9 +325,15 @@ window.imageAPI = {
     URL.revokeObjectURL(url);
   },
 
-  copyToClipboard: filePath => invoke('copy_to_clipboard', { filePath }),
+  // Rust reads most formats itself. The ones it cannot (SVG, AVIF) are copied as displayed.
+  copyImage: async filePath => {
+    if (await invoke('copy_to_clipboard', { filePath }).catch(() => false)) return true;
+    const bytes = uint8ArrayToBase64(await renderToPngBytes(filePath));
+    return invoke('copy_png_to_clipboard', { bytes });
+  },
   getClipboardDebugInfo: () => invoke('get_clipboard_debug_info'),
   pasteFromClipboard: () => invoke('paste_from_clipboard'),
+  getClipboardImageFile: () => invoke('clipboard_image_file'),
   savePastedImageBytes: (bytes, extension) =>
     invoke('save_pasted_image_bytes', { bytes: uint8ArrayToBase64(bytes), extension }),
   cleanupPastedFile: filePath => invoke('cleanup_pasted_file', { filePath }),
@@ -336,6 +363,8 @@ window.imageAPI = {
   close: () => invoke('window_close'),
   openInNewWindow: (path) => invoke('open_in_new_window', { path }),
   startWindowDrag: () => invoke('window_start_drag'),
+  // Bars hidden (Shift+Q): stop Windows' invisible caption buttons answering at the top right.
+  setWindowChromeHidden: hidden => invoke('set_window_chrome_hidden', { hidden }),
   getInitialFile: () => invoke('get_initial_file'),
 
   // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.

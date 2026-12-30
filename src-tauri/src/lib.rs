@@ -8,7 +8,10 @@ use sidecar_lock::SidecarLock;
 
 use arboard::{Clipboard, ImageData};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use image::{ImageBuffer, ImageFormat, ImageReader, Rgba};
+use image::{
+    metadata::Orientation, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat, ImageReader, Rgba,
+    RgbaImage,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
@@ -39,15 +42,15 @@ const STANDALONE_INSTANCE_ENV: &str = "IMAGE_VIEWER_STANDALONE_INSTANCE";
 #[cfg(windows)]
 use std::ffi::OsString;
 #[cfg(windows)]
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::{ffi::OsStringExt, process::CommandExt};
 #[cfg(windows)]
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM},
+    Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BI_RGB,
-        DIB_RGB_COLORS, HBITMAP,
+        CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, ScreenToClient, BITMAP, BITMAPINFO,
+        BI_RGB, DIB_RGB_COLORS, HBITMAP,
     },
     System::{
         DataExchange::{
@@ -55,12 +58,20 @@ use windows_sys::Win32::{
             IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
         },
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-        Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION},
+        Threading::{
+            OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW,
+            PROCESS_QUERY_LIMITED_INFORMATION,
+        },
     },
-    UI::Shell::{DragQueryFileW, HDROP},
+    UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
+    UI::Shell::{
+        DefSubclassProc, DragQueryFileW, RemoveWindowSubclass, SetWindowSubclass, HDROP,
+    },
     UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsIconic, IsWindowVisible, RemovePropW,
-        SetPropW, ShowWindowAsync, SW_MINIMIZE,
+        EnumWindows, GetClientRect, GetMessagePos, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, RemovePropW, SetPropW, ShowWindowAsync, HTCLIENT, HTCLOSE, HTMAXBUTTON,
+        HTMINBUTTON, HTRIGHT, HTTOP, HTTOPRIGHT, SM_CXPADDEDBORDER, SM_CXSIZE, SM_CYCAPTION,
+        SM_CYFRAME, SW_MINIMIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
     },
 };
 
@@ -77,7 +88,9 @@ const IMAGE_EXTS: &[&str] = &[
 
 // What the editor picker offers. The list lives here rather than in the
 // frontend because the picker itself now does too -- see set_editor_path.
-const EDITOR_PICKER_EXTS: &[&str] = &["exe", "bat", "cmd", "ps1", "sh", "py", "js"];
+// Only what Windows can start by itself: a .ps1, .sh, .py or .js could be
+// picked as well, and then failed every time (os error 193).
+const EDITOR_PICKER_EXTS: &[&str] = &["exe", "bat", "cmd"];
 
 // Backstop for read_file_bytes, which holds the file and its base64 encoding in
 // memory at once (and the renderer then decodes a third copy). No real TIFF
@@ -257,26 +270,33 @@ fn default_true() -> bool {
     true
 }
 
-// What save_settings receives from the frontend (only user-controlled toggles)
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SavedPrefs {
-    #[serde(default)]
-    show_editor_button: bool,
-    #[serde(default)]
-    square_app_corners: bool,
-    #[serde(default)]
-    expand_borderless_edges: bool,
-    #[serde(default)]
-    auto_open_slideshow: bool,
-    #[serde(default)]
-    auto_slideshow_fill_zoom: bool,
-    #[serde(default = "default_true")]
-    special_first_window: bool,
-    #[serde(default)]
-    edge_arrows_visible: bool,
-    #[serde(default)]
-    edge_arrows_invisible: bool,
+// What save_settings receives from the frontend: the toggles the user just changed, and only
+// those. Each window has its own copy of the settings, which may be days old.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct ChangedPrefs {
+    show_editor_button: Option<bool>,
+    square_app_corners: Option<bool>,
+    expand_borderless_edges: Option<bool>,
+    auto_open_slideshow: Option<bool>,
+    auto_slideshow_fill_zoom: Option<bool>,
+    special_first_window: Option<bool>,
+    edge_arrows_visible: Option<bool>,
+    edge_arrows_invisible: Option<bool>,
+}
+
+impl ChangedPrefs {
+    fn apply(&self, settings: &mut Settings) {
+        let set = |to: &mut bool, value: Option<bool>| *to = value.unwrap_or(*to);
+        set(&mut settings.show_editor_button, self.show_editor_button);
+        set(&mut settings.square_app_corners, self.square_app_corners);
+        set(&mut settings.expand_borderless_edges, self.expand_borderless_edges);
+        set(&mut settings.auto_open_slideshow, self.auto_open_slideshow);
+        set(&mut settings.auto_slideshow_fill_zoom, self.auto_slideshow_fill_zoom);
+        set(&mut settings.special_first_window, self.special_first_window);
+        set(&mut settings.edge_arrows_visible, self.edge_arrows_visible);
+        set(&mut settings.edge_arrows_invisible, self.edge_arrows_invisible);
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -297,8 +317,10 @@ struct ClipboardDebugInfo {
     windows_file_drop: Vec<String>,
 }
 
+// `rename_all` names the variants, `rename_all_fields` what is inside them. Without the second
+// the page looked for `filePath`, was sent `file_path`, and no paste ever opened.
 #[derive(Debug, Serialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum PasteResult {
     File { file_path: String, temporary: bool },
 }
@@ -663,7 +685,9 @@ fn collect_categorized_candidates(
 
         if is_dir {
             if depth < CATEGORIZER_MAX_SCAN_DEPTH {
-                collect_categorized_candidates(&path, depth + 1, candidates)?;
+                // A folder in it that cannot be read is passed over: only the library itself
+                // being unreadable is a reason to show nothing at all.
+                let _ = collect_categorized_candidates(&path, depth + 1, candidates);
             }
             continue;
         }
@@ -1084,6 +1108,29 @@ fn load_settings_inner(app: &AppHandle) -> Settings {
         .and_then(|data| serde_json::from_str::<Settings>(&data).ok())
         .map(normalize_settings)
         .unwrap_or_default()
+}
+
+/// For the commands that write the file back. There a file that cannot be read is an error, not an
+/// empty one: the next save would put the defaults over the folders, ticked types and window places.
+fn load_settings_to_change(app: &AppHandle) -> Result<Settings, String> {
+    read_settings_to_change(&settings_path(app)?)
+}
+
+fn read_settings_to_change(path: &Path) -> Result<Settings, String> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Settings::default())
+        }
+        Err(error) => return Err(format!("Not saved, the settings cannot be read: {error}")),
+    };
+    if let Ok(settings) = serde_json::from_slice::<Settings>(&data) {
+        return Ok(normalize_settings(settings));
+    }
+    // Broken for good. Start over, but keep what was there.
+    fs::copy(path, path.with_extension("json.bad"))
+        .map_err(|error| format!("Not saved, the settings file is broken: {error}"))?;
+    Ok(Settings::default())
 }
 
 // Write-then-rename rather than a direct write: an in-place fs::write that's
@@ -1786,14 +1833,27 @@ fn image_to_clipboard(file_path: &Path) -> Result<bool, String> {
         return Ok(false);
     }
 
-    let image = ImageReader::open(file_path)
+    put_on_clipboard(decode_upright(file_path)?)?;
+    Ok(true)
+}
+
+/// The picture the way it is displayed. A phone writes a photo as the sensor saw it, with a note on how
+/// to turn it; a viewer turns it, and the copy came out lying on its side.
+fn decode_upright(file_path: &Path) -> Result<RgbaImage, String> {
+    let mut decoder = ImageReader::open(file_path)
         .map_err(|error| format!("Failed to open image: {error}"))?
         .with_guessed_format()
         .map_err(|error| format!("Failed to detect image format: {error}"))?
-        .decode()
-        .map_err(|error| format!("Failed to decode image: {error}"))?
-        .to_rgba8();
+        .into_decoder()
+        .map_err(|error| format!("Failed to decode image: {error}"))?;
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let mut image = DynamicImage::from_decoder(decoder)
+        .map_err(|error| format!("Failed to decode image: {error}"))?;
+    image.apply_orientation(orientation);
+    Ok(image.to_rgba8())
+}
 
+fn put_on_clipboard(image: RgbaImage) -> Result<(), String> {
     let width = usize::try_from(image.width()).map_err(|_| "Image is too wide.".to_string())?;
     let height = usize::try_from(image.height()).map_err(|_| "Image is too tall.".to_string())?;
     let data = ImageData {
@@ -1805,8 +1865,7 @@ fn image_to_clipboard(file_path: &Path) -> Result<bool, String> {
     Clipboard::new()
         .map_err(|error| format!("Failed to access clipboard: {error}"))?
         .set_image(data)
-        .map_err(|error| format!("Failed to copy image: {error}"))?;
-    Ok(true)
+        .map_err(|error| format!("Failed to copy image: {error}"))
 }
 
 fn temp_paste_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -1817,12 +1876,39 @@ fn temp_paste_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .join("clipboard-pastes"))
 }
 
+/// How long a pasted picture is kept.
+const PASTE_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Clears out old pasted pictures at startup. Only old ones: every "Open in new window" is another process that
+/// starts up too, and clearing everything took away the picture it was asked to open and those still on
+/// screen in other windows.
 fn clean_temp_paste_dir(app: &AppHandle) {
-    let Ok(dir) = temp_paste_dir(app) else {
+    if let Ok(dir) = temp_paste_dir(app) {
+        remove_files_older_than(&dir, PASTE_KEPT_FOR);
+    }
+}
+
+fn remove_files_older_than(dir: &Path, age: Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    if dir.exists() {
-        let _ = fs::remove_dir_all(&dir);
+    for entry in entries.filter_map(Result::ok) {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|elapsed| elapsed > age));
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Whether `path` is one of this app's own copies of a pasted picture.
+fn is_pasted_file(app: &AppHandle, path: &Path) -> bool {
+    let dir = temp_paste_dir(app).ok().and_then(|dir| dir.canonicalize().ok());
+    match (dir, path.canonicalize()) {
+        (Some(dir), Ok(path)) => path.starts_with(dir),
+        _ => false,
     }
 }
 
@@ -2279,6 +2365,7 @@ exit 2
             &script,
         ])
         .env("IMAGE_VIEWER_PASTE_OUT", &temp_path)
+        .creation_flags(CREATE_NO_WINDOW) // or a console flashes up whenever there is no image to paste
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -2699,13 +2786,18 @@ async fn read_file_bytes(file_path: String) -> Result<String, String> {
 // produced, so coverage does not depend on remembering it at each call site.
 // The scope is a set, so re-allowing a file already in it is free; it grows
 // only with the number of distinct images viewed in one run.
+//
+// Returns when the file was last changed, for the URL it is shown under; none if refused.
 #[tauri::command]
-fn allow_image_asset(app: AppHandle, path: String) -> bool {
+fn allow_image_asset(app: AppHandle, path: String) -> Option<u64> {
     let path = PathBuf::from(path);
-    if !is_image_path(&path) || !path.is_file() {
-        return false;
+    let metadata = fs::metadata(&path).ok()?;
+    if !is_image_path(&path) || !metadata.is_file() {
+        return None;
     }
-    app.asset_protocol_scope().allow_file(&path).is_ok()
+    app.asset_protocol_scope().allow_file(&path).ok()?;
+    let modified = metadata.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    Some(modified.map_or(0, |at| at.as_millis() as u64))
 }
 
 // async + spawn_blocking like the other I/O commands in this file — a plain
@@ -2728,6 +2820,24 @@ async fn copy_to_clipboard(
     .await
 }
 
+/// For what `copy_to_clipboard` cannot decode: the page sends the picture as it displays it, as a PNG.
+#[tauri::command]
+async fn copy_png_to_clipboard(
+    state: tauri::State<'_, AppState>,
+    bytes: String,
+) -> Result<bool, String> {
+    run_locked(&state.clipboard_lock, move || {
+        let png = BASE64
+            .decode(bytes)
+            .map_err(|error| format!("Failed to read the image: {error}"))?;
+        let image = image::load_from_memory_with_format(&png, ImageFormat::Png)
+            .map_err(|error| format!("Failed to decode image: {error}"))?;
+        put_on_clipboard(image.to_rgba8())?;
+        Ok(true)
+    })
+    .await
+}
+
 #[tauri::command]
 fn get_clipboard_debug_info() -> ClipboardDebugInfo {
     clipboard_debug_info()
@@ -2743,6 +2853,14 @@ async fn paste_from_clipboard(
     state: tauri::State<'_, AppState>,
 ) -> Result<Option<PasteResult>, String> {
     run_locked(&state.clipboard_lock, move || clipboard_image(&app)).await
+}
+
+/// The first picture among files copied in Explorer, by its path. Null for a copied picture itself.
+#[tauri::command]
+async fn clipboard_image_file(
+    state: tauri::State<'_, AppState>,
+) -> Result<Option<PasteResult>, String> {
+    run_locked(&state.clipboard_lock, || Ok(clipboard_file_list_image())).await
 }
 
 // `bytes` is base64 (see read_file_bytes) rather than Vec<u8> for the same
@@ -2773,38 +2891,37 @@ async fn save_pasted_image_bytes(
 
 #[tauri::command]
 fn cleanup_pasted_file(app: AppHandle, file_path: String) -> bool {
-    let Ok(dir) = temp_paste_dir(&app).and_then(|path| {
-        path.canonicalize()
-            .map_err(|error| format!("Failed to resolve paste directory: {error}"))
-    }) else {
-        return false;
-    };
-
     let path = PathBuf::from(file_path);
-    let Ok(path) = path.canonicalize() else {
-        return false;
-    };
+    is_pasted_file(&app, &path) && fs::remove_file(path).is_ok()
+}
 
-    if !path.starts_with(dir) {
-        return false;
-    }
-
-    fs::remove_file(path).is_ok()
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitialFile {
+    file_path: String,
+    // A pasted picture, which belongs to no folder.
+    temporary: bool,
 }
 
 #[tauri::command]
-fn get_initial_file(state: tauri::State<'_, AppState>, window: WebviewWindow) -> Option<String> {
-    if let Ok(mut pending) = state.pending_initial_files.lock() {
-        if let Some(file_path) = pending.remove(window.label()) {
-            return Some(file_path);
-        }
-    }
-
-    if window.label() == "main" {
-        return initial_file_arg().map(|path| path.to_string_lossy().to_string());
-    }
-
-    None
+fn get_initial_file(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    window: WebviewWindow,
+) -> Option<InitialFile> {
+    let handed_over = state
+        .pending_initial_files
+        .lock()
+        .ok()
+        .and_then(|mut pending| pending.remove(window.label()));
+    let file_path = handed_over.or_else(|| {
+        (window.label() == "main")
+            .then(initial_file_arg)
+            .flatten()
+            .map(|path| path.to_string_lossy().to_string())
+    })?;
+    let temporary = is_pasted_file(&app, Path::new(&file_path));
+    Some(InitialFile { file_path, temporary })
 }
 
 // Open `path` in a brand-new, fully independent app instance — the same thing
@@ -2814,7 +2931,15 @@ fn get_initial_file(state: tauri::State<'_, AppState>, window: WebviewWindow) ->
 // separate process with its own main window, the caller is completely
 // unaffected — e.g. a running slideshow keeps going.
 #[tauri::command]
-fn open_in_new_window(path: String) -> Result<(), String> {
+fn open_in_new_window(app: AppHandle, path: String) -> Result<(), String> {
+    let mut path = PathBuf::from(path);
+    // A pasted picture is deleted as soon as this window moves on, so the new one gets its own.
+    if is_pasted_file(&app, &path) {
+        let extension = path.extension().unwrap_or_default().to_string_lossy();
+        let copy = temp_paste_path(&app, &extension)?;
+        fs::copy(&path, &copy).map_err(|error| format!("Failed to copy the picture: {error}"))?;
+        path = copy;
+    }
     let exe = std::env::current_exe()
         .map_err(|error| format!("Failed to resolve executable path: {error}"))?;
     std::process::Command::new(exe)
@@ -2860,6 +2985,129 @@ fn set_window_square_corners(window: WebviewWindow, square: bool) -> Result<(), 
     set_square_window_corners(&window, square)
 }
 
+// "Clicking the top-right corner closes the app while the bars are hidden" is Windows' own close
+// button. An undecorated tao window still carries WS_CAPTION | WS_SYSMENU, and when the window is
+// flush with the top of a monitor, Windows turns a press on the frame row above where its caption
+// buttons WOULD be into a press on that button (Fitts's-law help for a cursor slammed into the
+// screen edge). Recorded 2026-10-10 in
+// super-image-viewer, where this comes from (tools/click-recorder.ps1 there): the click at the screen corner
+// hit-tests as HTTOPRIGHT, yet the title bar's close button (OBJID_TITLEBAR child 5) goes pressed,
+// capture starts, and on release the app exits with code 0. With the bars shown that pixel sits
+// above the app's own ✕, so it is left alone; while they are hidden, this subclass makes the
+// caption-button zone of the frame answer as client area, which never reaches that logic.
+#[cfg(windows)]
+const HIDDEN_CHROME_SUBCLASS_ID: usize = 0x4956_5443;
+
+/// Whether a screen point lies in the frame zone where Windows would place the minimize,
+/// maximize and close buttons: the window's top-right corner, three buttons wide.
+#[cfg(windows)]
+unsafe fn in_caption_button_zone(hwnd: HWND, x: i32, y: i32) -> bool {
+    let mut point = POINT { x, y };
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    if ScreenToClient(hwnd, &mut point) == 0 || GetClientRect(hwnd, &mut client) == 0 {
+        return false;
+    }
+    let dpi = GetDpiForWindow(hwnd);
+    let button_w = GetSystemMetricsForDpi(SM_CXSIZE, dpi).max(46 * dpi as i32 / 96);
+    let padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    let zone_w = 3 * button_w + padding;
+    let zone_h = GetSystemMetricsForDpi(SM_CYCAPTION, dpi)
+        + GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+        + padding;
+    point.x >= client.right - zone_w && point.y < client.top + zone_h
+}
+
+#[cfg(windows)]
+fn is_caption_area_hit(code: u32) -> bool {
+    matches!(
+        code,
+        HTTOP | HTTOPRIGHT | HTRIGHT | HTCLOSE | HTMAXBUTTON | HTMINBUTTON
+    )
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn hidden_chrome_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => {
+            let hit = DefSubclassProc(hwnd, msg, wparam, lparam);
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+            if is_caption_area_hit(hit as u32) && in_caption_button_zone(hwnd, x, y) {
+                return HTCLIENT as LRESULT;
+            }
+            hit
+        }
+        // Tauri's resize strip along the top edge forwards its clicks here as a posted
+        // WM_NCLBUTTONDOWN (with a pointer where the coordinates belong), so the same remap is
+        // reachable from inside the client area. Judge it by where the cursor really was.
+        WM_NCLBUTTONDOWN if is_caption_area_hit(wparam as u32) => {
+            let pos = GetMessagePos();
+            let x = (pos & 0xFFFF) as i16 as i32;
+            let y = ((pos >> 16) & 0xFFFF) as i16 as i32;
+            if in_caption_button_zone(hwnd, x, y) {
+                return 0;
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(hidden_chrome_subclass_proc), id);
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+        _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Installs the caption-button guard while the window's bars are hidden, removes it when shown.
+#[cfg(windows)]
+fn set_hidden_chrome_guard(window: &WebviewWindow, hidden: bool) -> Result<(), String> {
+    let hwnd = window
+        .hwnd()
+        .map_err(|error| format!("Failed to read window handle: {error}"))?
+        .0 as isize;
+    // Subclassing only works from the thread that owns the window.
+    window
+        .run_on_main_thread(move || unsafe {
+            let hwnd = hwnd as HWND;
+            if hidden {
+                SetWindowSubclass(
+                    hwnd,
+                    Some(hidden_chrome_subclass_proc),
+                    HIDDEN_CHROME_SUBCLASS_ID,
+                    0,
+                );
+            } else {
+                RemoveWindowSubclass(
+                    hwnd,
+                    Some(hidden_chrome_subclass_proc),
+                    HIDDEN_CHROME_SUBCLASS_ID,
+                );
+            }
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(not(windows))]
+fn set_hidden_chrome_guard(_window: &WebviewWindow, _hidden: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+fn set_window_chrome_hidden(window: WebviewWindow, hidden: bool) -> Result<(), String> {
+    set_hidden_chrome_guard(&window, hidden)
+}
+
 #[tauri::command]
 fn adjust_window_borderless_edges(window: WebviewWindow, expand: bool) -> Result<(), String> {
     let bounds = current_logical_window_state(&window)?;
@@ -2897,18 +3145,11 @@ async fn load_settings(app: AppHandle) -> LoadedPrefs {
 async fn save_settings(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
-    settings: SavedPrefs,
+    settings: ChangedPrefs,
 ) -> Result<(), String> {
     run_locked(&state.settings_lock, move || {
-        let mut full = load_settings_inner(&app);
-        full.show_editor_button = settings.show_editor_button;
-        full.square_app_corners = settings.square_app_corners;
-        full.expand_borderless_edges = settings.expand_borderless_edges;
-        full.auto_open_slideshow = settings.auto_open_slideshow;
-        full.auto_slideshow_fill_zoom = settings.auto_slideshow_fill_zoom;
-        full.special_first_window = settings.special_first_window;
-        full.edge_arrows_visible = settings.edge_arrows_visible;
-        full.edge_arrows_invisible = settings.edge_arrows_invisible;
+        let mut full = load_settings_to_change(&app)?;
+        settings.apply(&mut full);
         save_settings_inner(&app, &full)?;
         // Outside processes read the setting off the window, so flip the marker
         // now rather than at the next launch. Placement and auto-slideshow are
@@ -2926,7 +3167,7 @@ async fn set_last_file(
     file_path: String,
 ) -> Result<(), String> {
     run_locked(&state.settings_lock, move || {
-        let mut settings = load_settings_inner(&app);
+        let mut settings = load_settings_to_change(&app)?;
         settings.last_file = Some(file_path);
         save_settings_inner(&app, &settings)
     })
@@ -2954,7 +3195,7 @@ async fn set_categorized_state(
     category_filter: Option<Vec<String>>,
 ) -> Result<(), String> {
     run_locked(&state.settings_lock, move || {
-        let mut settings = load_settings_inner(&app);
+        let mut settings = load_settings_to_change(&app)?;
         settings.categorized_root = root;
         settings.categorized_category_filter = category_filter;
         save_settings_inner(&app, &settings)
@@ -2989,7 +3230,7 @@ async fn get_view_settings(app: AppHandle) -> ViewSettings {
 #[tauri::command]
 async fn set_view_settings(app: AppHandle, state: tauri::State<'_, AppState>, view: ViewSettings) -> Result<(), String> {
     run_locked(&state.settings_lock, move || {
-        let mut settings = load_settings_inner(&app);
+        let mut settings = load_settings_to_change(&app)?;
         settings.startup_view = view.startup_view;
         settings.types_ticked = view.types_ticked;
         settings.types_known = view.types_known;
@@ -3063,15 +3304,28 @@ async fn get_multi_folders(app: AppHandle) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A window tells what it added or removed, never its whole list: another window may have added
+/// folders since this one read it.
+fn change_folder_list(folders: &mut Vec<String>, add: Vec<String>, remove: &[String]) {
+    let same = |one: &str, other: &str| one.to_lowercase() == other.to_lowercase();
+    folders.retain(|folder| !remove.iter().any(|gone| same(folder, gone)));
+    for folder in add {
+        if !folders.iter().any(|known| same(known, &folder)) {
+            folders.push(folder);
+        }
+    }
+}
+
 #[tauri::command]
-async fn set_multi_folders(
+async fn change_multi_folders(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
-    folders: Vec<String>,
+    add: Vec<String>,
+    remove: Vec<String>,
 ) -> Result<(), String> {
     run_locked(&state.settings_lock, move || {
-        let mut settings = load_settings_inner(&app);
-        settings.multi_folders = folders;
+        let mut settings = load_settings_to_change(&app)?;
+        change_folder_list(&mut settings.multi_folders, add, &remove);
         save_settings_inner(&app, &settings)
     })
     .await
@@ -3095,7 +3349,7 @@ async fn save_window_position_preset(
     let logical_state = current_logical_window_state(&window)?;
 
     run_locked(&state.settings_lock, move || {
-        let mut settings = load_settings_inner(&app);
+        let mut settings = load_settings_to_change(&app)?;
         // Store the geometry WITHOUT the borderless-edge outset when that
         // setting is on. The window being measured already carries the 2px
         // nudge (startup applied it), and restoring applies it again — so
@@ -3131,7 +3385,7 @@ async fn reset_window_position_preset(
     preset: String,
 ) -> Result<(), String> {
     run_locked(&state.settings_lock, move || {
-        let mut settings = load_settings_inner(&app);
+        let mut settings = load_settings_to_change(&app)?;
         match preset.as_str() {
             "first" => settings.first_window = None,
             "secondary" => settings.secondary_window = None,
@@ -3190,7 +3444,7 @@ async fn set_editor_path(
     };
 
     run_locked(&state.settings_lock, move || {
-        let mut settings = load_settings_inner(&app);
+        let mut settings = load_settings_to_change(&app)?;
         settings.editor_path = Some(editor_path.clone());
         save_settings_inner(&app, &settings)?;
         Ok(Some(editor_path))
@@ -3655,6 +3909,8 @@ pub fn run() {
             adjust_window_borderless_edges,
             allow_image_asset,
             cleanup_pasted_file,
+            clipboard_image_file,
+            copy_png_to_clipboard,
             copy_to_clipboard,
             get_categorized_state,
             get_clipboard_debug_info,
@@ -3682,7 +3938,8 @@ pub fn run() {
             get_view_settings,
             set_view_settings,
             set_last_file,
-            set_multi_folders,
+            change_multi_folders,
+            set_window_chrome_hidden,
             set_window_square_corners,
             view_log_show,
             view_log_zoomed,
@@ -3809,6 +4066,44 @@ mod tests {
             first_image_arg(["photo.png".to_string()], Some(&dir)).as_deref(),
             Some(path.as_path())
         );
+    }
+
+    // The page reads these names (renderer.js, openPastedFile and startup).
+    #[test]
+    fn what_a_paste_returns_is_named_the_way_the_page_reads_it() {
+        let paste = PasteResult::File { file_path: "x.png".into(), temporary: true };
+        assert_eq!(
+            serde_json::to_value(paste).unwrap(),
+            serde_json::json!({ "type": "file", "filePath": "x.png", "temporary": true })
+        );
+        let initial = InitialFile { file_path: "x.png".into(), temporary: false };
+        assert_eq!(serde_json::to_value(initial).unwrap()["filePath"], "x.png");
+    }
+
+    #[test]
+    fn only_old_pasted_pictures_are_cleared_out() {
+        let dir = scratch_dir("pastes");
+        let (old, new) = (touch(&dir, "old.png"), touch(&dir, "new.png"));
+        let yesterday = SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        File::options().write(true).open(&old).unwrap().set_modified(yesterday).unwrap();
+        remove_files_older_than(&dir, PASTE_KEPT_FOR);
+        assert!(!old.exists() && new.exists());
+    }
+
+    // A 2x1 photo that says "turn me a quarter": displayed, and so copied, as 1x2.
+    #[test]
+    fn a_turned_photo_is_copied_the_way_it_is_displayed() {
+        let dir = scratch_dir("turned");
+        let path = dir.join("photo.jpg");
+        let mut jpeg = Vec::new();
+        DynamicImage::new_rgb8(32, 16)
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), ImageFormat::Jpeg)
+            .unwrap();
+        // An Exif block with only the orientation (tag 0x0112 = 6), right after the start marker.
+        let exif = b"\xFF\xE1\x00\x22Exif\0\0MM\0\x2A\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0";
+        jpeg.splice(2..2, exif.iter().copied());
+        fs::write(&path, jpeg).unwrap();
+        assert_eq!(decode_upright(&path).unwrap().dimensions(), (16, 32));
     }
 
     // This machine's real desktop, in true physical pixels (per-monitor-v2):
@@ -3973,6 +4268,41 @@ mod tests {
 #[cfg(test)]
 mod settings_tests {
     use super::*;
+
+    fn scratch_file(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("image-viewer-settings-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("settings.json")
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_never_saved_over() {
+        let path = scratch_file("locked");
+        assert!(read_settings_to_change(&path).is_ok(), "none yet: a first start");
+        fs::write(&path, r#"{"multiFolders":["D:\\a"]}"#).unwrap();
+        assert_eq!(read_settings_to_change(&path).unwrap().multi_folders, ["D:\\a"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+            assert!(read_settings_to_change(&path).is_err());
+        }
+        fs::write(&path, "{ broken").unwrap();
+        assert!(read_settings_to_change(&path).unwrap().multi_folders.is_empty());
+        assert_eq!(fs::read_to_string(path.with_extension("json.bad")).unwrap(), "{ broken");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_window_changes_only_what_it_was_told_to() {
+        let mut settings = Settings { edge_arrows_visible: true, ..Settings::default() };
+        serde_json::from_str::<ChangedPrefs>(r#"{"squareAppCorners":true}"#).unwrap().apply(&mut settings);
+        assert!(settings.square_app_corners && settings.edge_arrows_visible && settings.special_first_window);
+        let mut folders = vec!["D:\\a".to_string(), "D:\\b".to_string()];
+        change_folder_list(&mut folders, vec!["d:\\A".into(), "D:\\c".into()], &["d:\\B".into()]);
+        assert_eq!(folders, ["D:\\a", "D:\\c"]);
+    }
 
     #[test]
     fn a_settings_file_that_lacks_any_one_field_keeps_the_others() {
