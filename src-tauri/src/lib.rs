@@ -2,6 +2,7 @@ mod shared_style;
 // Shared with the other viewers; not all of it is used here.
 #[allow(dead_code)]
 mod media_labels;
+mod media_list;
 mod sidecar_lock;
 mod view_log;
 use sidecar_lock::SidecarLock;
@@ -3804,6 +3805,7 @@ pub fn run() {
     // main window is still being created, which is before `setup` runs. Without
     // the seed the second half of a double-click stacks a duplicate window on
     // top of the one that is already opening that very file.
+    media_list::offer(std::env::args().skip(1));
     if let Some(path) = initial_file_arg() {
         if let Ok(mut last) = state.last_external_open.lock() {
             *last = Some((path.to_string_lossy().to_string(), Instant::now()));
@@ -3819,6 +3821,7 @@ pub fn run() {
     if std::env::var_os(STANDALONE_INSTANCE_ENV).is_none() {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
             let cwd = PathBuf::from(cwd);
+            media_list::offer(args.clone());
             let initial_file =
                 first_image_arg(args, Some(&cwd)).map(|path| path.to_string_lossy().to_string());
             // Queue only. This runs in a window procedure with the launching
@@ -3906,6 +3909,8 @@ pub fn run() {
         .plugin(shared_style::init())
         .invoke_handler(tauri::generate_handler![
             shared_style::shared_style_pick,
+            media_list::media_list,
+            media_list::media_live,
             adjust_window_borderless_edges,
             allow_image_asset,
             cleanup_pasted_file,

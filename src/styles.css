@@ -1311,6 +1311,18 @@ body.ui-hidden #debug-console.open {
    View: what is shown, blurred or left out
 ============================== */
 body.is-veiled:not(.reveal-held) #image { filter: blur(48px); }
+/* Opened from Personal Media Viewer, and hidden there since: covered, holding B does not lift it. */
+body.is-covered #image { visibility: hidden; }
+body.is-covered::after {
+  content: "Hidden with the view that is on now";
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+  font-size: 13px;
+  pointer-events: none;
+}
 #view-panel {
   position: fixed;
   right: 6px;

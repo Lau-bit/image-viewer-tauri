@@ -366,6 +366,9 @@ window.imageAPI = {
   // Bars hidden (Shift+Q): stop Windows' invisible caption buttons answering at the top right.
   setWindowChromeHidden: hidden => invoke('set_window_chrome_hidden', { hidden }),
   getInitialFile: () => invoke('get_initial_file'),
+  // The files Personal Media Viewer opened this window with (media_list.rs).
+  mediaList: file => invoke('media_list', { file }),
+  mediaLive: since => invoke('media_live', { since }),
 
   // Viewing log (src-tauri/src/view_log.rs). Never worth an error in the user's face.
   viewLogShow: (path, how) => invoke('view_log_show', { path, how }).catch(() => {}),

@@ -45,6 +45,7 @@ const state = {
   // discards the page (a wake from sleep that took the renderer process with
   // it, a crash) leaves this back at true instead of at whatever it was.
   randomize: true,
+  mediaList: null, // the files Personal Media Viewer opened this window with
   randomOrder: [],
   randomIndex: -1,
   randomKnownFiles: new Set(),
@@ -163,6 +164,7 @@ function getPersistedFolderMode() {
 }
 
 function setActiveFolderMode(mode) {
+  leaveMediaList();
   state.mode = normalizeFolderMode(mode);
   localStorage.setItem(FOLDER_MODE_STORAGE_KEY, state.mode);
 }
@@ -1184,6 +1186,8 @@ async function loadFile(filePath, { temporary = false, fromRandom = false, index
   try {
     folderFiles = temporary
       ? [filePath]
+      : state.mediaList
+        ? state.mediaList.files(filePath)
       : (fromRandom || state.mode === 'multi' || state.mode === 'categorized') && state.folderFiles.length
         ? state.folderFiles
         : await window.imageAPI.getFolderFiles(filePath);
@@ -1228,9 +1232,7 @@ async function loadFile(filePath, { temporary = false, fromRandom = false, index
     cleanupTempPastedFile(previousTempPastedFile);
   }
 
-  const name = filePath.replace(/\\/g, '/').split('/').pop();
-  filenameDisplay.textContent = name;
-  document.title = name + ' \u2014 Image Viewer';
+  showName();
 
   renderPositionDisplay();
 
@@ -1449,8 +1451,8 @@ async function refreshRandomFolderFiles(force = false) {
   state.lastRandomRefreshAt = now;
 
   let refreshed;
-  if (state.mode === 'multi' || state.mode === 'categorized') {
-    // Multi-folder and categorized modes maintain their own filtered aggregation
+  if (state.mode === 'multi' || state.mode === 'categorized' || state.mode === 'list') {
+    // Multi-folder and categorized modes, and a list from Personal Media Viewer, maintain their own filtered aggregation
     // in state.folderFiles. Re-scanning the raw on-disk folder here would ignore
     // the active folder/category filter and pull siblings from other categories
     // into the deck. Stay within the filtered set; rescans update it elsewhere.
@@ -2049,7 +2051,57 @@ function leftOutOfShuffle(path) {
 // The picture whose pixels are up. While the next one loads that is still the one before it.
 let onScreenKey = null;
 
+// --- A list from Personal Media Viewer (media-list.js) ---
+//
+// The window steps through the files that were on that app's page, in its order, and follows its NSFW view: a picture it
+// hides is covered here within half a second. The window stays open; stepping on leads to what is still shown.
+async function openMediaList(handed, file) {
+  state.mediaList = mediaList.create(handed, { live: window.imageAPI.mediaLive, changed: followMediaList });
+  // Not setActiveFolderMode: the browse mode the other windows open in is not this one's to change.
+  state.mode = 'list';
+  setRandomize(false);
+  state.folderFiles = state.mediaList.files(file);
+  await loadFile(file, { how: 'open' });
+}
+
+function leaveMediaList() {
+  if (!state.mediaList) return;
+  state.mediaList.stop();
+  state.mediaList = null;
+  document.body.classList.remove('is-covered');
+}
+
+function followMediaList() {
+  if (!state.mediaList) return;
+  const covered = document.body.classList.contains('is-covered');
+  state.folderFiles = state.mediaList.files(state.filePath);
+  state.folderIndex = indexOfFile(state.folderFiles, state.filePath);
+  resyncRandomOrderAfterFilterChange();
+  syncVeil();
+  showName();
+  renderPositionDisplay();
+  // Covered is not viewed.
+  const now = document.body.classList.contains('is-covered');
+  if (now !== covered) { displayedMedia = displayedMedia && { ...displayedMedia, how: 'auto' }; logDisplayedMedia(!now); }
+}
+
+function showName() {
+  const covered = document.body.classList.contains('is-covered');
+  const name = covered ? '' : state.mediaList?.nameOf(state.filePath) || baseName(state.filePath);
+  filenameDisplay.textContent = name;
+  document.title = (name ? name + ' \u2014 ' : '') + 'Image Viewer';
+}
+
 function syncVeil() {
+  if (state.mediaList) {
+    const shown = state.mediaList.shownAs(state.filePath);
+    // While the next picture loads, the pixels are still the last one's: its cover or blur stays until then.
+    const loading = onScreenKey !== null && onScreenKey !== fileKey(state.filePath);
+    const set = (name, on) => { if (on || !loading) document.body.classList.toggle(name, on); };
+    set('is-covered', shown === 'hide');
+    set('is-veiled', shown === 'blur');
+    return;
+  }
   const label = state.filePath && !isOpened(state.filePath) ? labelFor(state.filePath) : null;
   const plainFolder = state.mode !== 'categorized' && mediaFilter.levelOf(label) === 'not checked';
   const veiled = !!label && !plainFolder && mediaFilter.byLevel(label, state.view) !== 'show';
@@ -2061,6 +2113,7 @@ function syncVeil() {
 function notePictureOnScreen() {
   onScreenKey = fileKey(displayedMedia?.path);
   syncVeil();
+  if (state.mediaList) showName();
 }
 
 // Asked for once the folder's pictures are listed; arrow keys wait for the answer, opening does not.
@@ -4336,7 +4389,9 @@ function availableStartupFolderModes({ preferCategorized = false } = {}) {
       if (initialIsPasted) {
         await loadFile(startupFile, { temporary: true });
       } else if (initialFile) {
-        await openFileInMultiFolderMode(startupFile);
+        const handed = await window.imageAPI.mediaList(startupFile).catch(() => null);
+        if (handed?.items?.length) await openMediaList(handed, startupFile);
+        else await openFileInMultiFolderMode(startupFile);
       } else {
         await loadFile(startupFile);
       }
